@@ -202,6 +202,54 @@ jobs:
           [ "$rc" -eq 1 ] || { echo "expected exit 1 for a bad pin, got $rc"; exit 1; }
 
 
+  # The unit tests on Windows with a second MinGW-w64 GCC: MSYS2's, not the
+  # WinLibs one ci-build.ps1 downloads. It is a separate job, so a toolchain
+  # difference shows up here without touching the release-style build above.
+  # Only the packages the build needs are installed; no python, so the kconfiglib
+  # tests skip (AppKconfig) like the other tests that cannot run on Windows.
+  unit-tests-windows:
+    name: Unit tests (Windows, MSYS2 MinGW)
+    runs-on: windows-latest
+    env:
+      # Keep MSYS2 from rewriting arguments that look like POSIX paths.
+      MSYS2_ARG_CONV_EXCL: "*"
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up MSYS2 (MinGW-w64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            git
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+
+      - name: What the job has
+        run: |
+          for t in g++ cmake ninja git python python3 cmd ping; do
+            printf '%-10s' "$t"; command -v "$t" || echo "(not found)"
+          done
+          g++ --version | head -1
+          cmake --version | head -1
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DNAV_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build build -j
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
   no-tracker-refs:
     name: no tracker numbers
     if: github.event_name == 'pull_request'
