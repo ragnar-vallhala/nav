@@ -96,7 +96,9 @@ bool cmakelists_supports_app_kconfig(const std::string& cmakelists_text);
 bool cmakelists_supports_dep_opts(const std::string& cmakelists_text);
 
 /// True when a generated CMakeLists.txt has every feature the current template
-/// has, so `nav regen` has nothing to do. Every new template marker belongs in
+/// has, so `nav regen` has nothing to do. This is the conjunction of all five
+/// markers `nav build` refuses on: app_build, variants, app_kconfig, dep_opts
+/// and boot_image. Every new template marker belongs in
 /// this one function: a check that regen does not know about leaves a project
 /// told to run `nav regen` while regen says it is already current.
 bool cmakelists_is_current(const std::string& cmakelists_text);

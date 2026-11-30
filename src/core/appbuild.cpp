@@ -366,7 +366,8 @@ bool cmakelists_supports_boot_image(const std::string& t) {
 }
 
 bool cmakelists_is_current(const std::string& t) {
-    return cmakelists_supports_app_build(t) && cmakelists_supports_dep_opts(t) &&
+    return cmakelists_supports_app_build(t) && cmakelists_supports_variants(t) &&
+           cmakelists_supports_app_kconfig(t) && cmakelists_supports_dep_opts(t) &&
            cmakelists_supports_boot_image(t);
 }
 
