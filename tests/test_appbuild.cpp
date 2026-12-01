@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <initializer_list>
 #include <fstream>
 #include <unistd.h>
 
@@ -607,6 +608,50 @@ TEST(AppBuildTemplate, OlderTemplateWithoutConfigFileMarkerIsStale) {
     for (auto pos = t.find(marker); pos != std::string::npos; pos = t.find(marker))
         t.erase(pos, marker.size());
     EXPECT_FALSE(cmakelists_supports_dep_opts(t));
+}
+
+TEST(AppBuildTemplate, CurrentTemplateIsCurrent) {
+    EXPECT_TRUE(cmakelists_is_current(render_app_cmakelists("p")));
+}
+
+// Remove every occurrence of each marker from the current template.
+static std::string template_without(std::initializer_list<const char*> markers) {
+    std::string t = render_app_cmakelists("p");
+    for (const std::string m : markers)
+        for (auto pos = t.find(m); pos != std::string::npos; pos = t.find(m)) t.erase(pos, m.size());
+    return t;
+}
+
+// regen must not call a CMakeLists current when build would refuse it. Each marker `nav build` refuses on must also make regen see the file as stale,
+// while the other four markers stay present.
+static void expect_only_stale(const std::string& t, bool app_build, bool variants, bool kconfig, bool dep_opts,
+                              bool boot_image) {
+    EXPECT_EQ(cmakelists_supports_app_build(t), app_build);
+    EXPECT_EQ(cmakelists_supports_variants(t), variants);
+    EXPECT_EQ(cmakelists_supports_app_kconfig(t), kconfig);
+    EXPECT_EQ(cmakelists_supports_dep_opts(t), dep_opts);
+    EXPECT_EQ(cmakelists_supports_boot_image(t), boot_image);
+    EXPECT_FALSE(cmakelists_is_current(t));
+}
+
+TEST(AppBuildTemplate, TemplateWithoutBootImageIsNotCurrent) {
+    expect_only_stale(template_without({"NAV_APP_BOOT_IMAGE"}), true, true, true, true, false);
+}
+
+TEST(AppBuildTemplate, TemplateWithoutAppBuildIsNotCurrent) {
+    expect_only_stale(template_without({"nav-app.cmake"}), false, true, true, true, true);
+}
+
+TEST(AppBuildTemplate, TemplateWithoutVariantsIsNotCurrent) {
+    expect_only_stale(template_without({"NAV_APP_OUTPUT"}), true, false, true, true, true);
+}
+
+TEST(AppBuildTemplate, TemplateWithoutAppKconfigIsNotCurrent) {
+    expect_only_stale(template_without({"nav-app-kconfig.cmake", "NAV_APP_AUTOCONF"}), true, true, false, true, true);
+}
+
+TEST(AppBuildTemplate, TemplateWithoutDepOptsIsNotCurrent) {
+    expect_only_stale(template_without({"NAV_LINK_STUBS_AFTER_GROUP"}), true, true, true, false, true);
 }
 
 TEST(AppBuildTemplate, PassesConfigToNavhalByPathWhenSupported) {
