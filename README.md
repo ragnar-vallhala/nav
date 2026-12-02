@@ -50,6 +50,12 @@ nav monitor --baud 115200   # open the serial monitor
 | `nav regen` | Rewrite a nav-generated `CMakeLists.txt` from the current template (old one kept as `CMakeLists.txt.old`); needed before an older project can use `[build]` keys. |
 | `nav clean` | Remove build artifacts. |
 
+### The shared cache (`$NAV_HOME`)
+nav keeps its caches under `$NAV_HOME`, by default `~/.nav` (`%USERPROFILE%\.nav` on Windows when `HOME` is unset): NavHAL checkouts, git dependency clones at `deps/<repo>/<ref>`, and the Python venv.
+A branch ref is cloned once. `nav build` re-fetches it, once per run, when `nav.lock` pins a different commit for the same url and ref (the cache was only behind), and `nav update` always does.
+A branch that has moved past the pin still stops the build with the "nav.lock pins" mismatch until you run `nav update`.
+Refreshing replaces the cache directory, so two nav processes that share one `NAV_HOME` (for example several CI runners on one machine) can race; give each runner or job its own `NAV_HOME`.
+
 ### App sources and flags (`[build]` in `nav.toml`)
 An app is `nav.toml` + `.config` + sources; nav generates the CMake. Without any of these keys the app is `src/main.c` plus `include/`.
 ```toml
