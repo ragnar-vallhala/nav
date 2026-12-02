@@ -96,8 +96,14 @@ struct DepGraph {
 // same path, or the same git URL (cosmetic differences ignored) with the same
 // ref or the same resolved commit. The root's [overrides] replace a library's
 // source everywhere it is requested.
+//
+// With `lock`, a cached git dependency whose HEAD differs from the commit
+// `lock` pins for the same URL and ref is re-fetched once before it is used,
+// so a cache that merely fell behind does not look like drift. A refresh that
+// fails, or that still differs from the pin, leaves the mismatch for
+// reconcile_git_lock() to report.
 DepGraph resolve_dep_graph(IExecutionContext& ctx, const std::filesystem::path& root,
-                           const ProjectConfig& cfg);
+                           const ProjectConfig& cfg, const Lockfile* lock = nullptr);
 
 // Print a graph's errors and conflicts (with the chains that cause them and an
 // [overrides] hint) and its notes.
@@ -108,7 +114,8 @@ void report_dep_graph(const DepGraph& g);
 // receives the root's direct dependency names (canonical).
 std::optional<std::vector<ResolvedLib>>
 resolve_library_deps(IExecutionContext& ctx, const std::filesystem::path& root,
-                     const ProjectConfig& cfg, std::vector<std::string>* out_direct = nullptr);
+                     const ProjectConfig& cfg, std::vector<std::string>* out_direct = nullptr,
+                     const Lockfile* lock = nullptr);
 
 // Text tree of the graph rooted at `root_name`, e.g.
 //   app

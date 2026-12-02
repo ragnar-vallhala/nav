@@ -211,7 +211,20 @@ int BuildCommand::run(IExecutionContext& ctx, const std::vector<std::string>& ar
     fs::path effective_config;
     if (!cfg->dependencies.empty()) {
         std::vector<std::string> direct;
-        auto libs = resolve_library_deps(ctx, *root, *cfg, &direct);
+        // nav.lock's git pins: the resolver uses them to refresh a stale cache
+        // entry, and below every git library is pinned to the commit its ref
+        // resolved to, refusing a ref that now resolves somewhere else.
+        const fs::path lock_path = *root / "nav.lock";
+        Lockfile lock;
+        if (fs::exists(lock_path)) {
+            auto loaded = load_lockfile(lock_path);
+            if (!loaded) {
+                ui::error("nav.lock exists but could not be parsed; fix or remove it and rebuild.");
+                return 1;
+            }
+            lock = std::move(*loaded);
+        }
+        auto libs = resolve_library_deps(ctx, *root, *cfg, &direct, &lock);
         if (!libs) {
             ui::error("Could not resolve library dependencies. See errors above.");
             return 1;
@@ -226,18 +239,6 @@ int BuildCommand::run(IExecutionContext& ctx, const std::vector<std::string>& ar
                 for (const auto& o : opts) ui::info("Variant option for " + lib + ": " + o);
         }
 
-        // Pin every git library to the commit its ref resolved to (nav.lock
-        // "git"), and refuse a ref that now resolves somewhere else.
-        const fs::path lock_path = *root / "nav.lock";
-        Lockfile lock;
-        if (fs::exists(lock_path)) {
-            auto loaded = load_lockfile(lock_path);
-            if (!loaded) {
-                ui::error("nav.lock exists but could not be parsed; fix or remove it and rebuild.");
-                return 1;
-            }
-            lock = std::move(*loaded);
-        }
         auto pins = reconcile_git_lock(lock, *libs);
         for (const auto& n : pins.notes) ui::info("nav.lock: " + n);
         if (!pins.errors.empty()) {

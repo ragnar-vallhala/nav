@@ -209,6 +209,110 @@ TEST_F(Graph, TreeMarksConflictsAndRepeats) {
     EXPECT_NE(tree.find("└── c (*)"), std::string::npos) << tree;
 }
 
+// A cache entry is cloned once and never moves; nav.lock pins the commit the
+// ref resolved to. When the remote branch has since reached the pin, the
+// cache is merely behind and must be refreshed instead of failing the build.
+namespace {
+
+size_t clones_of(const MockExecutionContext& m, const std::string& url) {
+    size_t n = 0;
+    for (const auto& c : m.calls)
+        if (c.argv.size() > 2 && c.argv[0] == "git" && c.argv[1] == "clone" &&
+            c.argv[c.argv.size() - 2] == url)
+            ++n;
+    return n;
+}
+
+nav::core::Lockfile lock_pinning(const std::string& name, const std::string& url, const std::string& ref,
+                                 char commit) {
+    nav::core::Lockfile l;
+    l.git.push_back({name, url, ref, std::string(40, commit)});
+    return l;
+}
+
+}  // namespace
+
+class StaleCache : public Graph {
+protected:
+    // Cache c@main at commit '1' (one clone), then let the remote move to `remote`.
+    void cache_at_one_then_remote(char remote) {
+        repo(kC, "main", lib_toml("c"), '1');
+        cfg.dependencies = {git_dep("c", kC, "main")};
+        ASSERT_TRUE(nav::core::resolve_dep_graph(mock, home.path(), cfg).ok());
+        ASSERT_EQ(clones_of(mock, kC), 1u);
+        repo(kC, "main", lib_toml("c"), remote);
+    }
+};
+
+TEST_F(StaleCache, RefreshesOnceAndResolvesAtThePinnedCommit) {
+    cache_at_one_then_remote('2');
+    const auto lock = lock_pinning("c", kC, "main", '2');
+    DepGraph g = nav::core::resolve_dep_graph(mock, home.path(), cfg, &lock);
+    ASSERT_TRUE(g.ok());
+    ASSERT_NE(g.find("c"), nullptr);
+    EXPECT_EQ(g.find("c")->commit, std::string(40, '2'));
+    EXPECT_EQ(clones_of(mock, kC), 2u);  // the original clone plus exactly one refresh
+    auto copy = lock;
+    EXPECT_TRUE(nav::core::reconcile_git_lock(copy, g.libs).errors.empty());
+}
+
+TEST_F(StaleCache, RemoteMovedPastThePinStillFails) {
+    cache_at_one_then_remote('3');
+    auto lock = lock_pinning("c", kC, "main", '2');
+    DepGraph g = nav::core::resolve_dep_graph(mock, home.path(), cfg, &lock);
+    EXPECT_EQ(clones_of(mock, kC), 2u);
+    auto r = nav::core::reconcile_git_lock(lock, g.libs);
+    ASSERT_EQ(r.errors.size(), 1u);
+    EXPECT_NE(r.errors[0].find("resolved to " + std::string(40, '3') + ", but nav.lock pins " +
+                               std::string(40, '2')), std::string::npos) << r.errors[0];
+}
+
+TEST_F(StaleCache, MatchingCacheIsNotRefreshed) {
+    cache_at_one_then_remote('2');  // remote moved, but the cache still equals the pin
+    const auto lock = lock_pinning("c", kC, "main", '1');
+    DepGraph g = nav::core::resolve_dep_graph(mock, home.path(), cfg, &lock);
+    ASSERT_TRUE(g.ok());
+    EXPECT_EQ(g.find("c")->commit, std::string(40, '1'));
+    EXPECT_EQ(clones_of(mock, kC), 1u);
+}
+
+TEST_F(StaleCache, NoLockOrNoPinForThisRefIsNotRefreshed) {
+    cache_at_one_then_remote('2');
+    DepGraph none = nav::core::resolve_dep_graph(mock, home.path(), cfg);
+    EXPECT_EQ(none.find("c")->commit, std::string(40, '1'));
+    const auto other_ref = lock_pinning("c", kC, "dev", '2');  // the user changed the ref
+    DepGraph moved = nav::core::resolve_dep_graph(mock, home.path(), cfg, &other_ref);
+    EXPECT_EQ(moved.find("c")->commit, std::string(40, '1'));
+    EXPECT_EQ(clones_of(mock, kC), 1u);
+}
+
+TEST_F(StaleCache, FailedRefreshKeepsTheOldCommitAndTheMismatchError) {
+    cache_at_one_then_remote('2');
+    repos.clear();  // offline: every clone fails
+    auto lock = lock_pinning("c", kC, "main", '2');
+    DepGraph g = nav::core::resolve_dep_graph(mock, home.path(), cfg, &lock);
+    ASSERT_TRUE(g.ok());
+    EXPECT_EQ(g.find("c")->commit, std::string(40, '1'));
+    EXPECT_EQ(clones_of(mock, kC), 2u);
+    auto r = nav::core::reconcile_git_lock(lock, g.libs);
+    ASSERT_EQ(r.errors.size(), 1u);
+    EXPECT_NE(r.errors[0].find("nav.lock pins " + std::string(40, '2')), std::string::npos);
+}
+
+TEST_F(StaleCache, ASharedDependencyIsRefreshedOnlyOnce) {
+    // a and b both depend on c@main; even when the refresh fails, it is tried once.
+    repo(kA, "v1", lib_toml("a", "c = { git = \"" + kC + "\", ref = \"main\" }\n"), '5');
+    repo(kB, "v1", lib_toml("b", "c = { git = \"" + kC + "\", ref = \"main\" }\n"), '6');
+    repo(kC, "main", lib_toml("c"), '1');
+    cfg.dependencies = {git_dep("a", kA, "v1"), git_dep("b", kB, "v1")};
+    ASSERT_TRUE(nav::core::resolve_dep_graph(mock, home.path(), cfg).ok());
+    ASSERT_EQ(clones_of(mock, kC), 1u);
+    repos.erase(kC + "@main");
+    const auto lock = lock_pinning("c", kC, "main", '2');
+    nav::core::resolve_dep_graph(mock, home.path(), cfg, &lock);
+    EXPECT_EQ(clones_of(mock, kC), 2u);
+}
+
 TEST(DepGraphHelpers, NormalizesGitUrls) {
     using nav::core::normalize_git_url;
     EXPECT_EQ(normalize_git_url("https://github.com/x/c.git/"), "https://github.com/x/c");

@@ -140,6 +140,8 @@ struct Walker {
     IExecutionContext& ctx;
     const ProjectConfig& root_cfg;
     DepGraph& g;
+    const Lockfile* lock = nullptr;       // pins used to detect a stale cache entry
+    std::unordered_set<std::string> refreshed;  // url@ref already re-fetched this run
     std::unordered_set<std::string> done;
     std::vector<std::string> stack;  // canonical names on the current path
     struct Seen {
@@ -184,7 +186,29 @@ struct Walker {
             return false;
         }
         s.commit = git_head_commit(ctx, src);
+        refresh_if_stale(dep, s);
         return true;
+    }
+
+    // A cache entry is only cloned when absent, so a branch can move on while
+    // the entry (and nav.lock's pin) stays behind. When nav.lock pins this
+    // url + ref at a commit the cache does not hold, re-fetch once: if the
+    // remote is at the pin the cache was merely stale; otherwise the mismatch
+    // is real and reconcile_git_lock() reports it. A failed refresh (offline)
+    // keeps the cached commit.
+    void refresh_if_stale(const Dependency& dep, Source& s) {
+        if (!lock || s.commit.empty()) return;
+        const LockedGit* pin = nullptr;
+        for (const auto& p : lock->git)
+            if (p.ref == dep.ref && normalize_git_url(p.url) == s.where) { pin = &p; break; }
+        if (!pin || pin->commit == s.commit) return;
+        if (!refreshed.insert(s.where + "@" + dep.ref).second) return;
+        const std::string fresh = refresh_git_cache(ctx, dep.git, dep.ref);
+        if (fresh.empty()) return;
+        if (fresh == pin->commit)
+            ui::info("The cache of " + s.label + " was at " + s.commit.substr(0, 12) +
+                     "; refreshed it to " + fresh.substr(0, 12) + ", the commit nav.lock pins.");
+        s.commit = fresh;
     }
 
     std::optional<std::string> visit(Dependency dep, const fs::path& decl_root,
@@ -304,11 +328,12 @@ std::string q(const fs::path& p) { return "\"" + p.generic_string() + "\""; }
 
 } // namespace
 
-DepGraph resolve_dep_graph(IExecutionContext& ctx, const fs::path& root, const ProjectConfig& cfg) {
+DepGraph resolve_dep_graph(IExecutionContext& ctx, const fs::path& root, const ProjectConfig& cfg,
+                           const Lockfile* lock) {
     DepGraph g;
     ProjectConfig rc = cfg;
     if (rc.root.empty()) rc.root = root;
-    Walker w{ctx, rc, g};
+    Walker w{ctx, rc, g, lock};
     const std::string me = cfg.project_name.empty() ? "this project" : cfg.project_name;
     for (const auto& dep : cfg.dependencies)
         if (auto name = w.visit(dep, root, {me})) g.direct.push_back(*name);
@@ -345,8 +370,9 @@ void report_dep_graph(const DepGraph& g) {
 
 std::optional<std::vector<ResolvedLib>>
 resolve_library_deps(IExecutionContext& ctx, const fs::path& root,
-                     const ProjectConfig& cfg, std::vector<std::string>* out_direct) {
-    DepGraph g = resolve_dep_graph(ctx, root, cfg);
+                     const ProjectConfig& cfg, std::vector<std::string>* out_direct,
+                     const Lockfile* lock) {
+    DepGraph g = resolve_dep_graph(ctx, root, cfg, lock);
     report_dep_graph(g);
     if (!g.ok()) return std::nullopt;
     if (out_direct) *out_direct = g.direct;
