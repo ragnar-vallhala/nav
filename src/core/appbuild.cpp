@@ -223,6 +223,7 @@ std::optional<AppBuildPlan> plan_app_build(const ProjectConfig& cfg, std::string
     plan.libc = b.libc;
     if (!b.syscalls.empty()) plan.syscalls = b.syscalls;
     plan.deps_opt = b.deps_opt;
+    plan.gc_sections = b.gc_sections;
     plan.linker_fragment_position = b.linker_fragment_position;
     plan.output = b.output;
     if (!b.linker_fragment.empty()) {
@@ -305,6 +306,7 @@ std::string render_app_cmake(const AppBuildPlan& plan) {
     os << "set(NAV_APP_SYSCALLS " << cq(plan.syscalls) << ")\n";
     os << "set(NAV_APP_LINKER_FRAGMENT_POSITION " << cq(plan.linker_fragment_position) << ")\n";
     if (!plan.boot_image.empty()) os << "set(NAV_APP_BOOT_IMAGE " << cq(plan.boot_image) << ")\n";
+    if (plan.gc_sections) os << "set(NAV_APP_GC_SECTIONS ON)\n";
     os << "set(NAV_APP_DEPS_OPT" << (plan.deps_opt.empty() ? "" : " " + cq(plan.deps_opt)) << ")\n";
     for (const auto& ff : plan.file_flags) {
         os << "\nset_property(SOURCE";
@@ -365,10 +367,14 @@ bool cmakelists_supports_boot_image(const std::string& t) {
     return t.find("NAV_APP_BOOT_IMAGE") != std::string::npos;
 }
 
+bool cmakelists_supports_gc_sections(const std::string& t) {
+    return t.find("NAV_APP_GC_SECTIONS") != std::string::npos;
+}
+
 bool cmakelists_is_current(const std::string& t) {
     return cmakelists_supports_app_build(t) && cmakelists_supports_variants(t) &&
            cmakelists_supports_app_kconfig(t) && cmakelists_supports_dep_opts(t) &&
-           cmakelists_supports_boot_image(t);
+           cmakelists_supports_boot_image(t) && cmakelists_supports_gc_sections(t);
 }
 
 bool cmakelists_supports_dep_opts(const std::string& t) {

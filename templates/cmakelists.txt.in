@@ -143,6 +143,7 @@ set(NAV_APP_SYSCALLS nosys)
 set(NAV_APP_LINKER_FRAGMENT_POSITION before)
 set(NAV_APP_DEPS_OPT)
 set(NAV_APP_BOOT_IMAGE)
+set(NAV_APP_GC_SECTIONS OFF)
 if(EXISTS "${CMAKE_BINARY_DIR}/nav-app.cmake")
     include("${CMAKE_BINARY_DIR}/nav-app.cmake")
 endif()
@@ -172,7 +173,37 @@ if(NAV_APP_DEPS_OPT)
         endif()
     endforeach()
 endif()
+# [build] gc_sections: every dependency library gets one section per function and
+# per object so the link's --gc-sections (step 6) can drop what nothing uses.
+# NavHAL already compiles that way; the app (below) and the libraries do not.
+if(NAV_APP_GC_SECTIONS)
+    set(_nav_gc_seen)
+    foreach(_nav_t ${NAV_ALL_DEP_TARGETS})
+        if(TARGET ${_nav_t})
+            get_target_property(_nav_real ${_nav_t} ALIASED_TARGET)
+            if(_nav_real)
+                set(_nav_t ${_nav_real})
+            endif()
+            if("${_nav_t}" IN_LIST _nav_gc_seen)
+                continue()
+            endif()
+            list(APPEND _nav_gc_seen ${_nav_t})
+            get_target_property(_nav_type ${_nav_t} TYPE)
+            get_target_property(_nav_imported ${_nav_t} IMPORTED)
+            if(NOT _nav_imported AND NOT _nav_type STREQUAL "INTERFACE_LIBRARY" AND NOT _nav_type STREQUAL "UTILITY")
+                target_compile_options(${_nav_t} PRIVATE
+                    "$<$<COMPILE_LANGUAGE:C,CXX>:-ffunction-sections>"
+                    "$<$<COMPILE_LANGUAGE:C,CXX>:-fdata-sections>")
+            endif()
+        endif()
+    endforeach()
+endif()
 add_executable(${PROJECT_NAME} ${NAV_APP_SOURCES})
+if(NAV_APP_GC_SECTIONS)
+    target_compile_options(${PROJECT_NAME} PRIVATE
+        "$<$<COMPILE_LANGUAGE:C,CXX>:-ffunction-sections>"
+        "$<$<COMPILE_LANGUAGE:C,CXX>:-fdata-sections>")
+endif()
 # A build variant may rename the firmware file (nav.toml [variant.*] output).
 set(NAV_APP_FILE_NAME "${PROJECT_NAME}")
 if(NAV_APP_OUTPUT)
@@ -276,6 +307,11 @@ list(APPEND NAV_APP_SYS_LIBS -lgcc)
 set(NAV_APP_SPECS "--specs=nosys.specs")
 if(NAV_BOARD_ARCH STREQUAL "avr" OR (NAV_APP_LIBC STREQUAL "newlib" AND NAV_APP_SYSCALLS STREQUAL "none"))
     set(NAV_APP_SPECS)
+endif()
+# [build] gc_sections: drop unreferenced sections. One place for every link path
+# (board script, boot_image, linker_fragment, AVR), since all of them end here.
+if(NAV_APP_GC_SECTIONS)
+    list(APPEND NAV_APP_LINK_OPTIONS "-Wl,--gc-sections")
 endif()
 target_link_options(${PROJECT_NAME} PRIVATE
   ${NAV_APP_LINK_OPTIONS}

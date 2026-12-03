@@ -38,6 +38,7 @@ An app is `nav.toml`, `.config` and sources. If no `[build]` keys are present, t
 | `syscalls` | `"nosys"` | `"nosys"` or `"none"`. The README ties it to `libc = "newlib"`. |
 | `libs` | empty | Extra `-l` libraries. |
 | `deps_opt` | unset | One of `O0 O1 O2 O3 Os Og Oz`, applied to NavHAL and every dependency library. |
+| `gc_sections` | `false` | A boolean. `true` adds `-ffunction-sections -fdata-sections` to the app and every dependency library and `-Wl,--gc-sections` to the link. NavHAL already compiles that way. A non-boolean value fails the load. |
 
 Every list key must be an array of strings. A wrong type fails the load with a message such as `[build].sources must be an array of strings`, and a non-string element gives `must contain only strings`. A bad enumerated value fails with a message naming the allowed values, for example `[build].libc must be "none" or "newlib"`.
 

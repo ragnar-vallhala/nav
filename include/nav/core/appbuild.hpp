@@ -30,6 +30,7 @@ struct AppBuildPlan {
     std::string syscalls = "nosys";
     std::string linker_fragment_position = "before";
     std::string deps_opt;
+    bool gc_sections = false;               // -ffunction/-fdata-sections + --gc-sections
     std::string boot_image;                 // absolute, '/'-separated; empty = the board's linker.ld
     std::vector<std::string> libs;
     struct FileFlags {
@@ -74,6 +75,9 @@ std::optional<std::string> plan_boot_image(const ProjectConfig& cfg, const std::
 // True when a CMakeLists.txt honours NAV_APP_BOOT_IMAGE.
 bool cmakelists_supports_boot_image(const std::string& cmakelists_text);
 
+// True when a CMakeLists.txt honours NAV_APP_GC_SECTIONS.
+bool cmakelists_supports_gc_sections(const std::string& cmakelists_text);
+
 // Render the plan as build/nav-app.cmake (see templates/cmakelists.txt.in).
 std::string render_app_cmake(const AppBuildPlan& plan);
 
@@ -96,9 +100,9 @@ bool cmakelists_supports_app_kconfig(const std::string& cmakelists_text);
 bool cmakelists_supports_dep_opts(const std::string& cmakelists_text);
 
 /// True when a generated CMakeLists.txt has every feature the current template
-/// has, so `nav regen` has nothing to do. This is the conjunction of all five
-/// markers `nav build` refuses on: app_build, variants, app_kconfig, dep_opts
-/// and boot_image. Every new template marker belongs in
+/// has, so `nav regen` has nothing to do. This is the conjunction of all six
+/// markers `nav build` refuses on: app_build, variants, app_kconfig, dep_opts,
+/// boot_image and gc_sections. Every new template marker belongs in
 /// this one function: a check that regen does not know about leaves a project
 /// told to run `nav regen` while regen says it is already current.
 bool cmakelists_is_current(const std::string& cmakelists_text);

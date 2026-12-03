@@ -623,35 +623,40 @@ static std::string template_without(std::initializer_list<const char*> markers) 
 }
 
 // regen must not call a CMakeLists current when build would refuse it. Each marker `nav build` refuses on must also make regen see the file as stale,
-// while the other four markers stay present.
+// while the other five markers stay present.
 static void expect_only_stale(const std::string& t, bool app_build, bool variants, bool kconfig, bool dep_opts,
-                              bool boot_image) {
+                              bool boot_image, bool gc_sections) {
     EXPECT_EQ(cmakelists_supports_app_build(t), app_build);
     EXPECT_EQ(cmakelists_supports_variants(t), variants);
     EXPECT_EQ(cmakelists_supports_app_kconfig(t), kconfig);
     EXPECT_EQ(cmakelists_supports_dep_opts(t), dep_opts);
     EXPECT_EQ(cmakelists_supports_boot_image(t), boot_image);
+    EXPECT_EQ(cmakelists_supports_gc_sections(t), gc_sections);
     EXPECT_FALSE(cmakelists_is_current(t));
 }
 
 TEST(AppBuildTemplate, TemplateWithoutBootImageIsNotCurrent) {
-    expect_only_stale(template_without({"NAV_APP_BOOT_IMAGE"}), true, true, true, true, false);
+    expect_only_stale(template_without({"NAV_APP_BOOT_IMAGE"}), true, true, true, true, false, true);
 }
 
 TEST(AppBuildTemplate, TemplateWithoutAppBuildIsNotCurrent) {
-    expect_only_stale(template_without({"nav-app.cmake"}), false, true, true, true, true);
+    expect_only_stale(template_without({"nav-app.cmake"}), false, true, true, true, true, true);
 }
 
 TEST(AppBuildTemplate, TemplateWithoutVariantsIsNotCurrent) {
-    expect_only_stale(template_without({"NAV_APP_OUTPUT"}), true, false, true, true, true);
+    expect_only_stale(template_without({"NAV_APP_OUTPUT"}), true, false, true, true, true, true);
 }
 
 TEST(AppBuildTemplate, TemplateWithoutAppKconfigIsNotCurrent) {
-    expect_only_stale(template_without({"nav-app-kconfig.cmake", "NAV_APP_AUTOCONF"}), true, true, false, true, true);
+    expect_only_stale(template_without({"nav-app-kconfig.cmake", "NAV_APP_AUTOCONF"}), true, true, false, true, true, true);
 }
 
 TEST(AppBuildTemplate, TemplateWithoutDepOptsIsNotCurrent) {
-    expect_only_stale(template_without({"NAV_LINK_STUBS_AFTER_GROUP"}), true, true, true, false, true);
+    expect_only_stale(template_without({"NAV_LINK_STUBS_AFTER_GROUP"}), true, true, true, false, true, true);
+}
+
+TEST(AppBuildTemplate, TemplateWithoutGcSectionsIsNotCurrent) {
+    expect_only_stale(template_without({"NAV_APP_GC_SECTIONS"}), true, true, true, true, true, false);
 }
 
 TEST(AppBuildTemplate, PassesConfigToNavhalByPathWhenSupported) {
@@ -805,4 +810,70 @@ TEST(AppBuildBootImage, UnsetLeavesOutputUnchanged) {
     ASSERT_TRUE(bi);
     EXPECT_TRUE(bi->empty());
     EXPECT_EQ(render_app_cmake(AppBuildPlan{}).find("BOOT_IMAGE"), std::string::npos);
+}
+
+// --- gc_sections --------------------------------------------------------------
+
+TEST(AppBuildGcSections, ParsesDefaultOnAndRejectsNonBool) {
+    TempDir def;
+    write_toml(def.path(), "");
+    auto d = load_project_config(def.path());
+    ASSERT_TRUE(d);
+    EXPECT_FALSE(d->build.gc_sections);
+
+    TempDir on;
+    write_toml(on.path(), "[build]\ngc_sections = true\n");
+    auto o = load_project_config(on.path());
+    ASSERT_TRUE(o);
+    EXPECT_TRUE(o->build.gc_sections);
+    EXPECT_TRUE(o->build.declared);  // the key needs the [build]-aware CMakeLists.txt
+
+    TempDir off;
+    write_toml(off.path(), "[build]\ngc_sections = false\n");
+    auto f = load_project_config(off.path());
+    ASSERT_TRUE(f);
+    EXPECT_FALSE(f->build.gc_sections);
+
+    for (const char* bad : {"\"yes\"", "1", "[true]"}) {
+        TempDir b;
+        write_toml(b.path(), std::string("[build]\ngc_sections = ") + bad + "\n");
+        EXPECT_FALSE(load_project_config(b.path())) << bad;
+    }
+}
+
+TEST(AppBuildGcSections, RenderEmitsTheSwitchOnlyWhenOn) {
+    TempDir td;
+    touch(td.path(), "src/main.c");
+    ProjectConfig cfg;
+    cfg.root = td.path();
+    std::string err;
+    auto plan = plan_app_build(cfg, err);
+    ASSERT_TRUE(plan) << err;
+    // Off (the default) leaves nav-app.cmake exactly as it was before the key existed.
+    EXPECT_EQ(render_app_cmake(*plan).find("GC_SECTIONS"), std::string::npos);
+    cfg.build.gc_sections = true;
+    plan = plan_app_build(cfg, err);
+    ASSERT_TRUE(plan) << err;
+    EXPECT_TRUE(plan->gc_sections);
+    EXPECT_NE(render_app_cmake(*plan).find("set(NAV_APP_GC_SECTIONS ON)\n"), std::string::npos);
+}
+
+TEST(AppBuildGcSections, TemplateAppliesFlagsToAppLibrariesAndEveryLink) {
+    const std::string t = render_app_cmakelists("p");
+    EXPECT_TRUE(cmakelists_supports_gc_sections(t));
+    EXPECT_FALSE(cmakelists_supports_gc_sections("include(\"nav-app.cmake\")"));
+    // Off unless nav-app.cmake turns it on.
+    EXPECT_LT(t.find("set(NAV_APP_GC_SECTIONS OFF)"), t.find("include(\"${CMAKE_BINARY_DIR}/nav-app.cmake\")"));
+    // Compile flags on the app and on the dependency libraries.
+    EXPECT_NE(t.find("-ffunction-sections"), std::string::npos);
+    EXPECT_NE(t.find("-fdata-sections"), std::string::npos);
+    EXPECT_NE(t.find("foreach(_nav_t ${NAV_ALL_DEP_TARGETS})"), std::string::npos);
+    // One link flag, added to the link options every path (board script,
+    // boot_image, linker_fragment, AVR) goes through, before they are applied.
+    const auto flag = t.find("list(APPEND NAV_APP_LINK_OPTIONS \"-Wl,--gc-sections\")");
+    const auto apply = t.find("target_link_options(${PROJECT_NAME} PRIVATE\n  ${NAV_APP_LINK_OPTIONS}");
+    ASSERT_NE(flag, std::string::npos);
+    ASSERT_NE(apply, std::string::npos);
+    EXPECT_LT(t.find("set(NAV_APP_LINK_OPTIONS)"), flag);
+    EXPECT_LT(flag, apply);
 }
