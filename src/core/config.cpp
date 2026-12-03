@@ -205,6 +205,15 @@ bool parse_build_settings(const toml::table& tbl, BuildSettings& b) {
         b.deps_opt = *v;
         any = true;
     }
+    if (const toml::node* n = bt->get("gc_sections")) {
+        auto v = n->is_boolean() ? n->value<bool>() : std::nullopt;
+        if (!v) {
+            std::cerr << "nav.toml: [build].gc_sections must be true or false\n";
+            return false;
+        }
+        b.gc_sections = *v;
+        any = true;
+    }
     if (const toml::node* n = bt->get("linker_fragment_position")) {
         auto v = n->value<std::string>();
         if (!v || (*v != "before" && *v != "after")) {

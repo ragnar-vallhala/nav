@@ -82,6 +82,9 @@ struct BuildSettings {
     // -O level (e.g. "Os") applied per target to every dependency library and
     // NavHAL, overriding their defaults. Empty = leave them alone.
     std::string deps_opt;
+    // Section GC: compile the app and every dependency library with
+    // -ffunction-sections -fdata-sections and link with -Wl,--gc-sections.
+    bool gc_sections = false;
     // Extra libraries, each linked as -l<name>.
     std::vector<std::string> libs;
     // Firmware file name (set by a variant's `output`); empty = project name.
