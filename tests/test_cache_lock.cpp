@@ -1,6 +1,7 @@
 // The shared git cache under concurrent nav processes: refresh and first clone
 // of one entry must not race. Real git against a local repository, no network.
 #include "nav/core/cache.hpp"
+#include "nav/core/entry_lock.hpp"
 #include "nav/core/execution_context.hpp"
 #include "nav/core/navhal.hpp"
 
@@ -10,6 +11,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -54,12 +56,17 @@ protected:
         git({"commit", "-q", "-m", text});
     }
 
-    // Every entry next to the cache directory (tmp, old and lock leftovers).
+    // Every entry next to the cache directory (tmp, old and lock leftovers; not the lease directory).
     std::vector<std::string> siblings() const {
         std::vector<std::string> out;
         const fs::path parent = nav::core::git_cache_dir(url_, "main").parent_path();
         std::error_code ec;
-        for (const auto& e : fs::directory_iterator(parent, ec)) out.push_back(e.path().filename().string());
+        for (const auto& e : fs::directory_iterator(parent, ec)) {
+            const std::string n = e.path().filename().string();
+            // `.readers` holds this process's own read lease for as long as it lives.
+            if (n.size() > 8 && n.compare(n.size() - 8, 8, ".readers") == 0) continue;
+            out.push_back(n);
+        }
         return out;
     }
 
@@ -189,34 +196,34 @@ TEST_F(CacheLock, WaitsForALiveLockAndBreaksAStaleOne) {
     // A lock left by a killed nav is older than the stale limit and is broken.
     nav::core::remove_tree(dir);
     fs::create_directories(lock);
-    std::ofstream(lock / "stamp") << "x";
-    // The stamp file carries the time; setting a directory's time fails on Windows.
-    fs::last_write_time(lock / "stamp", fs::file_time_type::clock::now() - std::chrono::minutes(11));
+    std::ofstream(lock / "owner") << "x";
+    // The owner file carries the time; setting a directory's time fails on Windows.
+    fs::last_write_time(lock / "owner", fs::file_time_type::clock::now() - std::chrono::minutes(11));
     EXPECT_FALSE(nav::core::ensure_git_cached(ctx, url_, "main").empty());
     EXPECT_TRUE(nav::core::is_installed(dir));
     EXPECT_EQ(siblings(), std::vector<std::string>{dir.filename().string()});
 }
 
-// Staleness is read from <lock>/stamp, not from the directory's own mtime.
-TEST_F(CacheLock, StalenessComesFromTheStampFileNotTheDirectory) {
+// Staleness is read from <lock>/owner, not from the directory's own mtime.
+TEST_F(CacheLock, StalenessComesFromTheOwnerFileNotTheDirectory) {
     HostExecutionContext ctx;
     const fs::path dir = nav::core::git_cache_dir(url_, "main");
     const fs::path lock = dir.string() + ".lock";
     const auto old = fs::file_time_type::clock::now() - std::chrono::minutes(11);
 
-    // Old stamp, fresh directory: stale, broken at once.
+    // Old owner file, fresh directory: stale, broken at once.
     fs::create_directories(lock);
-    std::ofstream(lock / "stamp") << "x";
-    fs::last_write_time(lock / "stamp", old);
+    std::ofstream(lock / "owner") << "x";
+    fs::last_write_time(lock / "owner", old);
     const auto t0 = std::chrono::steady_clock::now();
     EXPECT_FALSE(nav::core::ensure_git_cached(ctx, url_, "main").empty());
     EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(5));
     EXPECT_FALSE(fs::exists(lock));
     nav::core::remove_tree(dir);
 
-    // Fresh stamp, old directory: live, so ensure waits for the holder.
+    // Fresh owner file, old directory: live, so ensure waits for the holder.
     fs::create_directories(lock);
-    std::ofstream(lock / "stamp") << "x";
+    std::ofstream(lock / "owner") << "x";
     std::error_code ec;
     fs::last_write_time(lock, old, ec);
     if (ec) GTEST_SKIP() << "cannot set a directory's time here";
@@ -238,6 +245,160 @@ TEST_F(CacheLock, LeftoversOfAKilledRunAreSweptOnTheNextRefresh) {
     fs::create_directories(dir.string() + ".old-1-2");
     EXPECT_FALSE(nav::core::refresh_git_cache(ctx, url_, "main").empty());
     EXPECT_EQ(siblings(), std::vector<std::string>{dir.filename().string()});
+}
+
+// --- read leases, heartbeat and owner token -----------------------------------
+
+namespace {
+
+// Short timings for the duration of a test; restored afterwards.
+struct ShortTiming {
+    nav::core::LockTiming saved = nav::core::lock_timing();
+    ShortTiming(int stale_ms, int beat_ms) {
+        nav::core::set_lock_timing({std::chrono::milliseconds(stale_ms), std::chrono::milliseconds(beat_ms)});
+    }
+    ~ShortTiming() { nav::core::set_lock_timing(saved); }
+};
+
+void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+// A lease or lock as another nav process would have left it: written by this
+// test under a name the library does not know as its own.
+fs::path foreign_lease(const fs::path& entry, const std::string& name = "99999-1-1") {
+    const fs::path dir = nav::core::readers_path(entry);
+    fs::create_directories(dir);
+    std::ofstream(dir / name) << "";
+    return dir / name;
+}
+
+}  // namespace
+
+TEST_F(CacheLock, RefreshWaitsForALiveReaderAndProceedsAfterItEnds) {
+    HostExecutionContext ctx;
+    const fs::path dir = nav::core::git_cache_dir(url_, "main");
+    ASSERT_FALSE(nav::core::ensure_git_cached(ctx, url_, "main").empty());
+    std::ofstream(dir / "sentinel") << "x";
+    const fs::path lease = foreign_lease(dir);
+    std::atomic<bool> untouched_while_reading{false};
+    std::thread reader([&] {
+        sleep_ms(400);
+        untouched_while_reading = fs::exists(dir / "sentinel");  // not swapped yet
+        std::error_code ec;
+        fs::remove(lease, ec);
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_FALSE(nav::core::refresh_git_cache(ctx, url_, "main").empty());
+    const auto took = std::chrono::steady_clock::now() - t0;
+    reader.join();
+    EXPECT_GE(took, std::chrono::milliseconds(350));
+    EXPECT_TRUE(untouched_while_reading.load());
+    EXPECT_FALSE(fs::exists(dir / "sentinel"));  // swapped once the reader was gone
+}
+
+TEST_F(CacheLock, ADeadReaderDoesNotBlockARefreshForever) {
+    ShortTiming t(300, 50);
+    HostExecutionContext ctx;
+    const fs::path dir = nav::core::git_cache_dir(url_, "main");
+    ASSERT_FALSE(nav::core::ensure_git_cached(ctx, url_, "main").empty());
+    const fs::path lease = foreign_lease(dir);  // never touched again: its reader was killed
+    EXPECT_FALSE(nav::core::refresh_git_cache(ctx, url_, "main").empty());
+    EXPECT_FALSE(fs::exists(lease));
+}
+
+TEST_F(CacheLock, ARefreshIgnoresThisProcessesOwnLease) {
+    // The resolver asks for an entry and may then refresh it: it must not wait for itself.
+    HostExecutionContext ctx;
+    ASSERT_FALSE(nav::core::ensure_git_cached(ctx, url_, "main").empty());
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_FALSE(nav::core::refresh_git_cache(ctx, url_, "main").empty());
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(20));
+}
+
+TEST_F(CacheLock, AReaderWaitsForALiveWriterOnAnInstalledEntry) {
+    HostExecutionContext ctx;
+    const fs::path dir = nav::core::git_cache_dir(url_, "main");
+    ASSERT_FALSE(nav::core::ensure_git_cached(ctx, url_, "main").empty());
+    // Another process's refresh is under way; this one has not leased the entry yet
+    // (a fresh process): simulate with a writer lock and a path nobody leased.
+    const fs::path other = nav::core::git_cache_dir(url_, "other");
+    fs::create_directories(other);
+    std::ofstream(nav::core::install_marker(other)) << "ok\n";
+    const fs::path lock = nav::core::EntryLock::lock_path(other);
+    fs::create_directories(lock);
+    std::ofstream(lock / "owner") << "99999-1-1\n";
+    std::thread writer([&] {
+        sleep_ms(400);
+        std::error_code ec;
+        nav::core::remove_tree(lock);
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    nav::core::acquire_read_lease(other);
+    EXPECT_GE(std::chrono::steady_clock::now() - t0, std::chrono::milliseconds(350));
+    writer.join();
+    EXPECT_FALSE(fs::exists(lock));
+}
+
+TEST_F(CacheLock, HeartbeatKeepsALockAliveWellPastTheStaleAge) {
+    ShortTiming t(300, 50);
+    const fs::path entry = root_ / "home" / "entry";
+    auto a = std::make_unique<nav::core::EntryLock>(entry);
+    ASSERT_TRUE(a->held());
+    std::chrono::steady_clock::duration waited{};
+    std::thread other([&] {
+        const auto t0 = std::chrono::steady_clock::now();
+        nav::core::EntryLock b(entry);  // blocks for as long as a is alive
+        waited = std::chrono::steady_clock::now() - t0;
+    });
+    sleep_ms(1200);  // four times the stale age
+    a.reset();
+    other.join();
+    EXPECT_GE(waited, std::chrono::milliseconds(1100));
+    EXPECT_FALSE(fs::exists(nav::core::EntryLock::lock_path(entry)));
+}
+
+TEST_F(CacheLock, ABrokenLocksOldHolderLeavesTheNewHoldersLockAlone) {
+    ShortTiming t(300, 50);
+    const fs::path entry = root_ / "home" / "entry";
+    const fs::path lock = nav::core::EntryLock::lock_path(entry);
+    auto old_holder = std::make_unique<nav::core::EntryLock>(entry);
+    ASSERT_TRUE(old_holder->held());
+    // Its lock is broken and another process takes the entry.
+    nav::core::remove_tree(lock);
+    fs::create_directories(lock);
+    std::ofstream(lock / "owner") << "99999-1-1\n";
+    const auto stamp = fs::file_time_type::clock::now() - std::chrono::hours(1);
+    fs::last_write_time(lock / "owner", stamp);
+    sleep_ms(250);  // several heartbeats of the old holder
+    EXPECT_EQ(fs::last_write_time(lock / "owner"), stamp) << "the old holder kept someone else's lock alive";
+    old_holder.reset();
+    ASSERT_TRUE(fs::exists(lock)) << "the old holder removed someone else's lock";
+    std::ifstream in(lock / "owner");
+    std::string owner;
+    in >> owner;
+    EXPECT_EQ(owner, "99999-1-1");
+}
+
+TEST_F(CacheLock, TheHeartbeatThreadEndsWithItsLock) {
+    ShortTiming t(300, 50);
+    const fs::path entry = root_ / "home" / "entry";
+    const fs::path lock = nav::core::EntryLock::lock_path(entry);
+    for (int i = 0; i < 50; ++i) {  // would pile up threads if any outlived its lock
+        nav::core::EntryLock l(entry);
+        ASSERT_TRUE(l.held());
+    }
+    EXPECT_FALSE(fs::exists(lock));
+}
+
+TEST_F(CacheLock, ALiveReadersLeaseIsKeptFreshByTheHeartbeat) {
+    ShortTiming t(300, 50);
+    HostExecutionContext ctx;
+    const fs::path dir = nav::core::git_cache_dir(url_, "main");
+    ASSERT_FALSE(nav::core::ensure_git_cached(ctx, url_, "main").empty());
+    sleep_ms(700);  // well past the stale age
+    std::vector<fs::path> leases;
+    for (const auto& e : fs::directory_iterator(nav::core::readers_path(dir))) leases.push_back(e.path());
+    ASSERT_EQ(leases.size(), 1u);
+    EXPECT_LT(fs::file_time_type::clock::now() - fs::last_write_time(leases[0]), std::chrono::milliseconds(300));
 }
 
 // --- remove_tree ---------------------------------------------------------------

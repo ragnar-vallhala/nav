@@ -1,6 +1,7 @@
 #include "nav/core/navhal.hpp"
 
 #include "nav/core/cache.hpp"
+#include "nav/core/entry_lock.hpp"
 #include "nav/core/semver.hpp"
 #include "nav/core/ui.hpp"
 
@@ -13,7 +14,6 @@
 #include <sstream>
 #include <string>
 #include <system_error>
-#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -80,75 +80,6 @@ std::string unique_suffix() {
 #endif
     return std::to_string(pid) + "-" + std::to_string(ns);
 }
-
-// A per-entry lock: the directory `<entry>.lock`, taken around the first clone
-// and around a refresh of one cache entry, so two nav processes sharing a
-// NAV_HOME (several CI runners on one machine) serialize on it. create_directory
-// is atomic and exclusive on POSIX and on Windows, which a lock file opened
-// with ofstream is not. A holder killed mid-clone leaves the directory behind,
-// so a lock older than kStaleLock is broken. That is longer than a slow clone
-// of a large dependency over a poor link takes; a live holder past it loses
-// the lock and the race is back for that one entry, which is no worse than
-// having no lock. If the lock cannot be created at all (read-only cache, odd
-// filesystem) the caller goes on unlocked, as it did before locks existed.
-constexpr std::chrono::minutes kStaleLock{10};
-
-// The liveness stamp lives in a regular file inside the lock directory, not in
-// the directory's own mtime: on Windows (MinGW) std::filesystem cannot set a
-// directory's time, so a directory mtime could never be refreshed or tested.
-// A lock without the file (made by an older nav) is judged by the directory.
-fs::path lock_stamp(const fs::path& lock) { return lock / "stamp"; }
-
-std::chrono::seconds lock_age(const fs::path& lock, std::error_code& ec) {
-    std::error_code sec;
-    auto t = fs::last_write_time(lock_stamp(lock), sec);
-    if (sec) t = fs::last_write_time(lock, ec);
-    else ec.clear();
-    return std::chrono::duration_cast<std::chrono::seconds>(fs::file_time_type::clock::now() - t);
-}
-
-class EntryLock {
-public:
-    explicit EntryLock(const fs::path& entry) : path_(entry.string() + ".lock") {
-        std::error_code ec;
-        fs::create_directories(path_.parent_path(), ec);
-        const auto began = std::chrono::steady_clock::now();
-        bool told = false;
-        for (;;) {
-            if (fs::create_directory(path_, ec)) {
-                held_ = true;
-                std::ofstream(lock_stamp(path_)) << "nav\n";
-                return;
-            }
-            if (ec) return;  // cannot lock here: proceed unlocked
-            const auto age = lock_age(path_, ec);
-            if (!ec && age > kStaleLock) {
-                // Rename first so that of several waiters only one breaks it.
-                fs::path gone = path_;
-                gone += ".stale-" + unique_suffix();
-                fs::rename(path_, gone, ec);
-                remove_tree(gone);
-                continue;
-            }
-            if (!told && std::chrono::steady_clock::now() - began > std::chrono::seconds(3)) {
-                told = true;
-                ui::info("Waiting for another nav to finish with " + entry.string() + " (if none is running, delete " +
-                         path_.string() + ").");
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-    }
-    ~EntryLock() {
-        if (!held_) return;
-        remove_tree(path_);  // the directory holds the stamp file
-    }
-    EntryLock(const EntryLock&) = delete;
-    EntryLock& operator=(const EntryLock&) = delete;
-
-private:
-    fs::path path_;
-    bool held_ = false;
-};
 
 // Under the entry lock nobody else is cloning or swapping `dir`, so any
 // `<dir>.tmp-*` / `<dir>.old-*` sibling is a leftover (a killed nav, or an old
@@ -238,8 +169,21 @@ fs::path ensure_navhal_cached(IExecutionContext& ctx, const std::string& ref) {
 fs::path ensure_git_cached(IExecutionContext& ctx, const std::string& url,
                            const std::string& ref) {
     const std::string label = url + (ref.empty() ? "" : ("@" + ref));
-    return clone_into_cache(ctx, url, ref, git_cache_dir(url, ref), label,
-                            /*trim_datasheets=*/false, /*recurse_submodules=*/true);
+    const fs::path dir = git_cache_dir(url, ref);
+    // The caller goes on to read `dir`, possibly for a whole build, so take a
+    // read lease on it: a refresh in another nav process then waits instead of
+    // swapping the tree out from under it. The entry is re-checked once the
+    // lease is held, because a swap may have been under way when it was asked for.
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        if (is_installed(dir)) {
+            acquire_read_lease(dir);
+            if (is_installed(dir)) return dir;
+        }
+        if (clone_into_cache(ctx, url, ref, dir, label, /*trim_datasheets=*/false,
+                             /*recurse_submodules=*/true).empty())
+            return {};
+    }
+    return is_installed(dir) ? dir : fs::path{};
 }
 
 std::string git_head_commit(IExecutionContext& ctx, const fs::path& repo) {
@@ -362,7 +306,7 @@ static std::optional<ResolvedNavhal> adopt_legacy_clone(IExecutionContext& ctx, 
         fs::copy(legacy, tmp, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
         if (!ec) fs::rename(tmp, dir, ec);
         if (ec) {
-                remove_tree(tmp);
+            remove_tree(tmp);
             if (!is_installed(dir)) return std::nullopt;
         }
     }
@@ -501,6 +445,7 @@ std::string refresh_git_cache(IExecutionContext& ctx, const std::string& url, co
     std::error_code ec;
     fs::create_directories(dir.parent_path(), ec);
     EntryLock lock(dir);
+    lock.wait_for_readers();  // builds in other processes that are reading this entry
     // Another process may have refreshed the entry while this one waited.
     if (!want_commit.empty() && is_installed(dir)) {
         const std::string head = git_head_commit(ctx, dir);
