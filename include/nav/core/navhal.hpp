@@ -68,7 +68,15 @@ bool is_unsafe_git_arg(const std::string& s);
 // Re-fetch a git dependency's shared cache entry <url>@<ref> from upstream and
 // swap it in (a branch ref otherwise never moves once cached). Returns the
 // commit now cached, or empty on failure.
-std::string refresh_git_cache(IExecutionContext& ctx, const std::string& url, const std::string& ref);
+//
+// Taken under the entry's lock (`<entry>.lock`), so concurrent nav processes on
+// one NAV_HOME serialize and a first clone waits for a refresh instead of
+// cloning its own copy. `want_commit`, when set, is the commit the caller needs:
+// if the entry already holds it once the lock is acquired (a concurrent run
+// refreshed it) that commit is returned without cloning again. Empty always
+// re-clones.
+std::string refresh_git_cache(IExecutionContext& ctx, const std::string& url, const std::string& ref,
+                              const std::string& want_commit = {});
 
 // Ensure NavHAL <ref> exists in the shared per-user cache (see navhal_cache_dir),
 // cloning it exactly once if absent and reusing it on every later call. Returns

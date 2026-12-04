@@ -203,7 +203,7 @@ struct Walker {
             if (p.ref == dep.ref && normalize_git_url(p.url) == s.where) { pin = &p; break; }
         if (!pin || pin->commit == s.commit) return;
         if (!refreshed.insert(s.where + "@" + dep.ref).second) return;
-        const std::string fresh = refresh_git_cache(ctx, dep.git, dep.ref);
+        const std::string fresh = refresh_git_cache(ctx, dep.git, dep.ref, pin->commit);
         if (fresh.empty()) return;
         if (fresh == pin->commit)
             ui::info("The cache of " + s.label + " was at " + s.commit.substr(0, 12) +

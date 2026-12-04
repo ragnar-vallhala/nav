@@ -13,6 +13,7 @@
 #include <sstream>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -80,6 +81,89 @@ std::string unique_suffix() {
     return std::to_string(pid) + "-" + std::to_string(ns);
 }
 
+// A per-entry lock: the directory `<entry>.lock`, taken around the first clone
+// and around a refresh of one cache entry, so two nav processes sharing a
+// NAV_HOME (several CI runners on one machine) serialize on it. create_directory
+// is atomic and exclusive on POSIX and on Windows, which a lock file opened
+// with ofstream is not. A holder killed mid-clone leaves the directory behind,
+// so a lock older than kStaleLock is broken. That is longer than a slow clone
+// of a large dependency over a poor link takes; a live holder past it loses
+// the lock and the race is back for that one entry, which is no worse than
+// having no lock. If the lock cannot be created at all (read-only cache, odd
+// filesystem) the caller goes on unlocked, as it did before locks existed.
+constexpr std::chrono::minutes kStaleLock{10};
+
+// The liveness stamp lives in a regular file inside the lock directory, not in
+// the directory's own mtime: on Windows (MinGW) std::filesystem cannot set a
+// directory's time, so a directory mtime could never be refreshed or tested.
+// A lock without the file (made by an older nav) is judged by the directory.
+fs::path lock_stamp(const fs::path& lock) { return lock / "stamp"; }
+
+std::chrono::seconds lock_age(const fs::path& lock, std::error_code& ec) {
+    std::error_code sec;
+    auto t = fs::last_write_time(lock_stamp(lock), sec);
+    if (sec) t = fs::last_write_time(lock, ec);
+    else ec.clear();
+    return std::chrono::duration_cast<std::chrono::seconds>(fs::file_time_type::clock::now() - t);
+}
+
+class EntryLock {
+public:
+    explicit EntryLock(const fs::path& entry) : path_(entry.string() + ".lock") {
+        std::error_code ec;
+        fs::create_directories(path_.parent_path(), ec);
+        const auto began = std::chrono::steady_clock::now();
+        bool told = false;
+        for (;;) {
+            if (fs::create_directory(path_, ec)) {
+                held_ = true;
+                std::ofstream(lock_stamp(path_)) << "nav\n";
+                return;
+            }
+            if (ec) return;  // cannot lock here: proceed unlocked
+            const auto age = lock_age(path_, ec);
+            if (!ec && age > kStaleLock) {
+                // Rename first so that of several waiters only one breaks it.
+                fs::path gone = path_;
+                gone += ".stale-" + unique_suffix();
+                fs::rename(path_, gone, ec);
+                remove_tree(gone);
+                continue;
+            }
+            if (!told && std::chrono::steady_clock::now() - began > std::chrono::seconds(3)) {
+                told = true;
+                ui::info("Waiting for another nav to finish with " + entry.string() + " (if none is running, delete " +
+                         path_.string() + ").");
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+    ~EntryLock() {
+        if (!held_) return;
+        remove_tree(path_);  // the directory holds the stamp file
+    }
+    EntryLock(const EntryLock&) = delete;
+    EntryLock& operator=(const EntryLock&) = delete;
+
+private:
+    fs::path path_;
+    bool held_ = false;
+};
+
+// Under the entry lock nobody else is cloning or swapping `dir`, so any
+// `<dir>.tmp-*` / `<dir>.old-*` sibling is a leftover (a killed nav, or an old
+// copy Windows could not delete while a process had files open in it).
+void sweep_leftovers(const fs::path& dir) {
+    std::error_code ec;
+    const std::string stem = dir.filename().string();
+    std::vector<fs::path> doomed;
+    for (const auto& e : fs::directory_iterator(dir.parent_path(), ec)) {
+        const std::string n = e.path().filename().string();
+        if (n.rfind(stem + ".tmp-", 0) == 0 || n.rfind(stem + ".old-", 0) == 0) doomed.push_back(e.path());
+    }
+    for (const auto& p : doomed) remove_tree(p);
+}
+
 // Clone `url` at `ref` into the cache slot `dir`, via a temp sibling + atomic
 // rename so an interrupted clone never leaves a half-populated entry. `ref` may
 // be empty (clone the default branch). On success the completion marker is
@@ -99,10 +183,15 @@ fs::path clone_into_cache(IExecutionContext& ctx, const std::string& url,
 
     std::error_code ec;
     fs::create_directories(dir.parent_path(), ec);
+    // Absent or mid-refresh: wait for whoever is populating or swapping the
+    // entry, then use what they left rather than cloning a second copy.
+    EntryLock lock(dir);
+    if (is_installed(dir)) return dir;
+    sweep_leftovers(dir);
 
     fs::path tmp = dir;
     tmp += ".tmp-" + unique_suffix();
-    fs::remove_all(tmp, ec);
+    remove_tree(tmp);
 
     ui::step("Caching", "Fetching " + label + " into the shared cache (one-time)");
     std::vector<std::string> cmd = {"git", "clone", "--depth", "1"};
@@ -118,13 +207,12 @@ fs::path clone_into_cache(IExecutionContext& ctx, const std::string& url,
     auto res = ctx.execute(cmd);
     if (res.exit_code != 0) {
         ui::error("Failed to clone " + label + ".");
-        std::error_code rmec;
-        fs::remove_all(tmp, rmec);
+        remove_tree(tmp);
         // A concurrent run may have populated the cache in the meantime.
         return is_installed(dir) ? dir : fs::path{};
     }
 
-    if (trim_datasheets) fs::remove_all(tmp / "datasheets", ec);
+    if (trim_datasheets) remove_tree(tmp / "datasheets");
 
     // Completion marker — its presence is what is_installed() checks.
     std::ofstream(install_marker(tmp)) << "ok\n";
@@ -133,8 +221,7 @@ fs::path clone_into_cache(IExecutionContext& ctx, const std::string& url,
     if (ec) {
         // Lost a race (another run created `dir`) or cross-device move — clean up
         // and accept the cache only if it is now valid.
-        std::error_code rmec;
-        fs::remove_all(tmp, rmec);
+        remove_tree(tmp);
         return is_installed(dir) ? dir : fs::path{};
     }
     return dir;
@@ -194,7 +281,7 @@ bool looks_like_commit(const std::string& r) {
 bool fetch_ref_into(IExecutionContext& ctx, const std::string& url, const std::string& ref,
                     const fs::path& tmp, const std::string& label) {
     std::error_code ec;
-    fs::remove_all(tmp, ec);
+    remove_tree(tmp);
     ui::step("Caching", "Fetching " + label + " into the shared cache");
     if (!looks_like_commit(ref)) {
         return ctx.execute({"git", "clone", "--depth", "1", "--branch", ref, "--progress", "--",
@@ -206,7 +293,7 @@ bool fetch_ref_into(IExecutionContext& ctx, const std::string& url, const std::s
         ctx.execute({"git", "-C", tmp.string(), "checkout", "-q", "--detach", "FETCH_HEAD"}, "", true)
                 .exit_code == 0)
         return true;
-    fs::remove_all(tmp, ec);
+    remove_tree(tmp);
     return ctx.execute({"git", "clone", "--progress", "--", url, tmp.string()}).exit_code == 0 &&
            ctx.execute({"git", "-C", tmp.string(), "checkout", "-q", "--detach", ref}, "", true)
                    .exit_code == 0;
@@ -220,8 +307,7 @@ std::optional<ResolvedNavhal> fetch_navhal(IExecutionContext& ctx, const NavhalS
     std::error_code ec;
     fs::create_directories(tmp.parent_path(), ec);
     auto fail = [&](const std::string& why) -> std::optional<ResolvedNavhal> {
-        std::error_code rmec;
-        fs::remove_all(tmp, rmec);
+        remove_tree(tmp);
         ui::error(why);
         return std::nullopt;
     };
@@ -232,15 +318,14 @@ std::optional<ResolvedNavhal> fetch_navhal(IExecutionContext& ctx, const NavhalS
 
     const fs::path dir = navhal_commit_dir(spec.git, commit);
     if (is_installed(dir)) {
-        fs::remove_all(tmp, ec);
+        remove_tree(tmp);
         return ResolvedNavhal{dir, commit};
     }
-    fs::remove_all(tmp / "datasheets", ec);
+    remove_tree(tmp / "datasheets");
     std::ofstream(install_marker(tmp)) << "ok\n";
     fs::rename(tmp, dir, ec);
     if (ec) { // lost a race with another run, or a cross-device move
-        std::error_code rmec;
-        fs::remove_all(tmp, rmec);
+        remove_tree(tmp);
         if (is_installed(dir)) return ResolvedNavhal{dir, commit};
         return fail("Could not place NavHAL in the cache: " + ec.message());
     }
@@ -277,8 +362,7 @@ static std::optional<ResolvedNavhal> adopt_legacy_clone(IExecutionContext& ctx, 
         fs::copy(legacy, tmp, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
         if (!ec) fs::rename(tmp, dir, ec);
         if (ec) {
-            std::error_code rmec;
-            fs::remove_all(tmp, rmec);
+                remove_tree(tmp);
             if (!is_installed(dir)) return std::nullopt;
         }
     }
@@ -410,21 +494,29 @@ std::string tag_at_commit(const std::string& ls_remote_tags, const std::string& 
     return best;
 }
 
-std::string refresh_git_cache(IExecutionContext& ctx, const std::string& url, const std::string& ref) {
+std::string refresh_git_cache(IExecutionContext& ctx, const std::string& url, const std::string& ref,
+                              const std::string& want_commit) {
     if (!check_git_args(url, ref)) return {};
     const fs::path dir = git_cache_dir(url, ref);
     std::error_code ec;
     fs::create_directories(dir.parent_path(), ec);
+    EntryLock lock(dir);
+    // Another process may have refreshed the entry while this one waited.
+    if (!want_commit.empty() && is_installed(dir)) {
+        const std::string head = git_head_commit(ctx, dir);
+        if (head == want_commit) return head;
+    }
+    sweep_leftovers(dir);
     fs::path tmp = dir;
     tmp += ".tmp-" + unique_suffix();
-    fs::remove_all(tmp, ec);
+    remove_tree(tmp);
 
     ui::step("Caching", "Refreshing " + url + (ref.empty() ? "" : "@" + ref));
     std::vector<std::string> cmd = {"git", "clone", "--depth", "1"};
     if (!ref.empty()) { cmd.push_back("--branch"); cmd.push_back(ref); }
     cmd.insert(cmd.end(), {"--recurse-submodules", "--shallow-submodules", "--progress", "--", url, tmp.string()});
     if (ctx.execute(cmd).exit_code != 0) {
-        fs::remove_all(tmp, ec);
+        remove_tree(tmp);
         ui::error("Failed to refresh " + url + (ref.empty() ? "" : "@" + ref) + ".");
         return {};
     }
@@ -437,11 +529,11 @@ std::string refresh_git_cache(IExecutionContext& ctx, const std::string& url, co
     fs::rename(tmp, dir, ec);
     if (ec) {
         if (had) fs::rename(old, dir, ec);
-        fs::remove_all(tmp, ec);
+        remove_tree(tmp);
         ui::error("Could not replace the cache entry for " + url + ".");
         return {};
     }
-    if (had) fs::remove_all(old, ec);
+    if (had) remove_tree(old);
     return git_head_commit(ctx, dir);
 }
 

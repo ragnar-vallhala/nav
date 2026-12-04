@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <system_error>
 
 namespace fs = std::filesystem;
 
@@ -87,6 +88,27 @@ fs::path install_marker(const fs::path& package_dir) {
 bool is_installed(const fs::path& package_dir) {
     std::error_code ec;
     return fs::exists(package_dir, ec) && fs::exists(install_marker(package_dir), ec);
+}
+
+void remove_tree(const fs::path& path) {
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    if (!ec) return;
+    // Clear the read-only bit of the directory, then of each entry as it is
+    // met, directories before their contents are read or unlinked.
+    const auto make_writable = [](const fs::path& p, bool dir) {
+        std::error_code pec;
+        if (fs::is_symlink(p, pec)) return;
+        fs::permissions(p, dir ? fs::perms::owner_all : fs::perms::owner_read | fs::perms::owner_write,
+                        fs::perm_options::add, pec);
+    };
+    if (fs::is_directory(path, ec)) make_writable(path, true);
+    std::error_code wec;
+    for (fs::recursive_directory_iterator it(path, fs::directory_options::skip_permission_denied, wec), end;
+         !wec && it != end; it.increment(wec))
+        make_writable(it->path(), it->is_directory(wec));
+    ec.clear();
+    fs::remove_all(path, ec);
 }
 
 } // namespace nav::core
