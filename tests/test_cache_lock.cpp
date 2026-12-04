@@ -262,6 +262,24 @@ struct ShortTiming {
     ~ShortTiming() { nav::core::set_lock_timing(saved); }
 };
 
+// Timings for the heartbeat tests. On Windows (MinGW) a file time that was set
+// and read back is truncated to whole seconds, so a file touched just now can
+// read up to a second old: stale ages and slack there are in seconds. Elsewhere
+// they stay small so the tests run fast.
+#ifdef _WIN32
+constexpr int kStaleMs = 3000;  // assumed: >> 1 s truncation + one beat
+constexpr int kBeatMs = 300;
+constexpr int kHoldMs = 4500;   // a lock held well past the stale age
+constexpr int kSlackMs = 500;   // allowed shortfall when measuring a wait
+constexpr int kLeaseSleepMs = 4000;
+#else
+constexpr int kStaleMs = 300;
+constexpr int kBeatMs = 50;
+constexpr int kHoldMs = 1200;
+constexpr int kSlackMs = 100;
+constexpr int kLeaseSleepMs = 700;
+#endif
+
 void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
 // A lease or lock as another nav process would have left it: written by this
@@ -298,7 +316,7 @@ TEST_F(CacheLock, RefreshWaitsForALiveReaderAndProceedsAfterItEnds) {
 }
 
 TEST_F(CacheLock, ADeadReaderDoesNotBlockARefreshForever) {
-    ShortTiming t(300, 50);
+    ShortTiming t(kStaleMs, kBeatMs);
     HostExecutionContext ctx;
     const fs::path dir = nav::core::git_cache_dir(url_, "main");
     ASSERT_FALSE(nav::core::ensure_git_cached(ctx, url_, "main").empty());
@@ -341,7 +359,7 @@ TEST_F(CacheLock, AReaderWaitsForALiveWriterOnAnInstalledEntry) {
 }
 
 TEST_F(CacheLock, HeartbeatKeepsALockAliveWellPastTheStaleAge) {
-    ShortTiming t(300, 50);
+    ShortTiming t(kStaleMs, kBeatMs);
     const fs::path entry = root_ / "home" / "entry";
     auto a = std::make_unique<nav::core::EntryLock>(entry);
     ASSERT_TRUE(a->held());
@@ -351,15 +369,15 @@ TEST_F(CacheLock, HeartbeatKeepsALockAliveWellPastTheStaleAge) {
         nav::core::EntryLock b(entry);  // blocks for as long as a is alive
         waited = std::chrono::steady_clock::now() - t0;
     });
-    sleep_ms(1200);  // four times the stale age
+    sleep_ms(kHoldMs);  // well past the stale age
     a.reset();
     other.join();
-    EXPECT_GE(waited, std::chrono::milliseconds(1100));
+    EXPECT_GE(waited, std::chrono::milliseconds(kHoldMs - kSlackMs));
     EXPECT_FALSE(fs::exists(nav::core::EntryLock::lock_path(entry)));
 }
 
 TEST_F(CacheLock, ABrokenLocksOldHolderLeavesTheNewHoldersLockAlone) {
-    ShortTiming t(300, 50);
+    ShortTiming t(kStaleMs, kBeatMs);
     const fs::path entry = root_ / "home" / "entry";
     const fs::path lock = nav::core::EntryLock::lock_path(entry);
     auto old_holder = std::make_unique<nav::core::EntryLock>(entry);
@@ -368,10 +386,12 @@ TEST_F(CacheLock, ABrokenLocksOldHolderLeavesTheNewHoldersLockAlone) {
     nav::core::remove_tree(lock);
     fs::create_directories(lock);
     std::ofstream(lock / "owner") << "99999-1-1\n";
-    const auto stamp = fs::file_time_type::clock::now() - std::chrono::hours(1);
-    fs::last_write_time(lock / "owner", stamp);
-    sleep_ms(250);  // several heartbeats of the old holder
-    EXPECT_EQ(fs::last_write_time(lock / "owner"), stamp) << "the old holder kept someone else's lock alive";
+    fs::last_write_time(lock / "owner", fs::file_time_type::clock::now() - std::chrono::hours(1));
+    sleep_ms(kBeatMs * 5);  // several heartbeats of the old holder
+    // Untouched means still about an hour old; compared as an age, not for equal
+    // times, since a read-back time may be truncated.
+    EXPECT_GT(fs::file_time_type::clock::now() - fs::last_write_time(lock / "owner"), std::chrono::minutes(30))
+        << "the old holder kept someone else's lock alive";
     old_holder.reset();
     ASSERT_TRUE(fs::exists(lock)) << "the old holder removed someone else's lock";
     std::ifstream in(lock / "owner");
@@ -381,7 +401,7 @@ TEST_F(CacheLock, ABrokenLocksOldHolderLeavesTheNewHoldersLockAlone) {
 }
 
 TEST_F(CacheLock, TheHeartbeatThreadEndsWithItsLock) {
-    ShortTiming t(300, 50);
+    ShortTiming t(kStaleMs, kBeatMs);
     const fs::path entry = root_ / "home" / "entry";
     const fs::path lock = nav::core::EntryLock::lock_path(entry);
     for (int i = 0; i < 50; ++i) {  // would pile up threads if any outlived its lock
@@ -392,15 +412,16 @@ TEST_F(CacheLock, TheHeartbeatThreadEndsWithItsLock) {
 }
 
 TEST_F(CacheLock, ALiveReadersLeaseIsKeptFreshByTheHeartbeat) {
-    ShortTiming t(300, 50);
+    ShortTiming t(kStaleMs, kBeatMs);
     HostExecutionContext ctx;
     const fs::path dir = nav::core::git_cache_dir(url_, "main");
     ASSERT_FALSE(nav::core::ensure_git_cached(ctx, url_, "main").empty());
-    sleep_ms(700);  // well past the stale age
+    sleep_ms(kLeaseSleepMs);  // well past the stale age
     std::vector<fs::path> leases;
     for (const auto& e : fs::directory_iterator(nav::core::readers_path(dir))) leases.push_back(e.path());
     ASSERT_EQ(leases.size(), 1u);
-    EXPECT_LT(fs::file_time_type::clock::now() - fs::last_write_time(leases[0]), std::chrono::milliseconds(300));
+    // Without the heartbeat it would be older than the sleep, past the stale age.
+    EXPECT_LT(fs::file_time_type::clock::now() - fs::last_write_time(leases[0]), std::chrono::milliseconds(kStaleMs));
 }
 
 // --- remove_tree ---------------------------------------------------------------
