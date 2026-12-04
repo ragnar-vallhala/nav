@@ -93,6 +93,20 @@ std::string unique_suffix() {
 // filesystem) the caller goes on unlocked, as it did before locks existed.
 constexpr std::chrono::minutes kStaleLock{10};
 
+// The liveness stamp lives in a regular file inside the lock directory, not in
+// the directory's own mtime: on Windows (MinGW) std::filesystem cannot set a
+// directory's time, so a directory mtime could never be refreshed or tested.
+// A lock without the file (made by an older nav) is judged by the directory.
+fs::path lock_stamp(const fs::path& lock) { return lock / "stamp"; }
+
+std::chrono::seconds lock_age(const fs::path& lock, std::error_code& ec) {
+    std::error_code sec;
+    auto t = fs::last_write_time(lock_stamp(lock), sec);
+    if (sec) t = fs::last_write_time(lock, ec);
+    else ec.clear();
+    return std::chrono::duration_cast<std::chrono::seconds>(fs::file_time_type::clock::now() - t);
+}
+
 class EntryLock {
 public:
     explicit EntryLock(const fs::path& entry) : path_(entry.string() + ".lock") {
@@ -103,10 +117,11 @@ public:
         for (;;) {
             if (fs::create_directory(path_, ec)) {
                 held_ = true;
+                std::ofstream(lock_stamp(path_)) << "nav\n";
                 return;
             }
             if (ec) return;  // cannot lock here: proceed unlocked
-            const auto age = fs::file_time_type::clock::now() - fs::last_write_time(path_, ec);
+            const auto age = lock_age(path_, ec);
             if (!ec && age > kStaleLock) {
                 // Rename first so that of several waiters only one breaks it.
                 fs::path gone = path_;
@@ -125,8 +140,7 @@ public:
     }
     ~EntryLock() {
         if (!held_) return;
-        std::error_code ec;
-        fs::remove(path_, ec);
+        remove_tree(path_);  // the directory holds the stamp file
     }
     EntryLock(const EntryLock&) = delete;
     EntryLock& operator=(const EntryLock&) = delete;
@@ -193,7 +207,6 @@ fs::path clone_into_cache(IExecutionContext& ctx, const std::string& url,
     auto res = ctx.execute(cmd);
     if (res.exit_code != 0) {
         ui::error("Failed to clone " + label + ".");
-        std::error_code rmec;
         remove_tree(tmp);
         // A concurrent run may have populated the cache in the meantime.
         return is_installed(dir) ? dir : fs::path{};
@@ -208,7 +221,6 @@ fs::path clone_into_cache(IExecutionContext& ctx, const std::string& url,
     if (ec) {
         // Lost a race (another run created `dir`) or cross-device move — clean up
         // and accept the cache only if it is now valid.
-        std::error_code rmec;
         remove_tree(tmp);
         return is_installed(dir) ? dir : fs::path{};
     }
@@ -295,7 +307,6 @@ std::optional<ResolvedNavhal> fetch_navhal(IExecutionContext& ctx, const NavhalS
     std::error_code ec;
     fs::create_directories(tmp.parent_path(), ec);
     auto fail = [&](const std::string& why) -> std::optional<ResolvedNavhal> {
-        std::error_code rmec;
         remove_tree(tmp);
         ui::error(why);
         return std::nullopt;
@@ -314,7 +325,6 @@ std::optional<ResolvedNavhal> fetch_navhal(IExecutionContext& ctx, const NavhalS
     std::ofstream(install_marker(tmp)) << "ok\n";
     fs::rename(tmp, dir, ec);
     if (ec) { // lost a race with another run, or a cross-device move
-        std::error_code rmec;
         remove_tree(tmp);
         if (is_installed(dir)) return ResolvedNavhal{dir, commit};
         return fail("Could not place NavHAL in the cache: " + ec.message());
@@ -352,8 +362,7 @@ static std::optional<ResolvedNavhal> adopt_legacy_clone(IExecutionContext& ctx, 
         fs::copy(legacy, tmp, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
         if (!ec) fs::rename(tmp, dir, ec);
         if (ec) {
-            std::error_code rmec;
-            remove_tree(tmp);
+                remove_tree(tmp);
             if (!is_installed(dir)) return std::nullopt;
         }
     }

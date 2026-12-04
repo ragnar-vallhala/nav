@@ -189,10 +189,45 @@ TEST_F(CacheLock, WaitsForALiveLockAndBreaksAStaleOne) {
     // A lock left by a killed nav is older than the stale limit and is broken.
     nav::core::remove_tree(dir);
     fs::create_directories(lock);
-    fs::last_write_time(lock, fs::file_time_type::clock::now() - std::chrono::minutes(11));
+    std::ofstream(lock / "stamp") << "x";
+    // The stamp file carries the time; setting a directory's time fails on Windows.
+    fs::last_write_time(lock / "stamp", fs::file_time_type::clock::now() - std::chrono::minutes(11));
     EXPECT_FALSE(nav::core::ensure_git_cached(ctx, url_, "main").empty());
     EXPECT_TRUE(nav::core::is_installed(dir));
     EXPECT_EQ(siblings(), std::vector<std::string>{dir.filename().string()});
+}
+
+// Staleness is read from <lock>/stamp, not from the directory's own mtime.
+TEST_F(CacheLock, StalenessComesFromTheStampFileNotTheDirectory) {
+    HostExecutionContext ctx;
+    const fs::path dir = nav::core::git_cache_dir(url_, "main");
+    const fs::path lock = dir.string() + ".lock";
+    const auto old = fs::file_time_type::clock::now() - std::chrono::minutes(11);
+
+    // Old stamp, fresh directory: stale, broken at once.
+    fs::create_directories(lock);
+    std::ofstream(lock / "stamp") << "x";
+    fs::last_write_time(lock / "stamp", old);
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_FALSE(nav::core::ensure_git_cached(ctx, url_, "main").empty());
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(5));
+    EXPECT_FALSE(fs::exists(lock));
+    nav::core::remove_tree(dir);
+
+    // Fresh stamp, old directory: live, so ensure waits for the holder.
+    fs::create_directories(lock);
+    std::ofstream(lock / "stamp") << "x";
+    std::error_code ec;
+    fs::last_write_time(lock, old, ec);
+    if (ec) GTEST_SKIP() << "cannot set a directory's time here";
+    std::thread holder([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        nav::core::remove_tree(lock);
+    });
+    const auto t1 = std::chrono::steady_clock::now();
+    EXPECT_FALSE(nav::core::ensure_git_cached(ctx, url_, "main").empty());
+    EXPECT_GE(std::chrono::steady_clock::now() - t1, std::chrono::milliseconds(350));
+    holder.join();
 }
 
 TEST_F(CacheLock, LeftoversOfAKilledRunAreSweptOnTheNextRefresh) {
