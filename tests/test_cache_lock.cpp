@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <functional>
 #include <future>
 #include <chrono>
 #include <memory>
@@ -580,4 +581,56 @@ TEST_F(CacheLock, AReaderGivesUpOnAWriterThatNeverFinishes) {
     EXPECT_GE(took, std::chrono::milliseconds(450));
     EXPECT_LT(took, std::chrono::seconds(10));
     EXPECT_TRUE(nav::core::holds_read_lease(entry));
+}
+
+// --- a reader that appears during the clone ---------------------------------------
+
+namespace {
+
+// Runs git for real, and once the clone has finished makes `on_cloned` run, as
+// a reader that gave up waiting and took its lease would.
+class CloneHookContext : public nav::core::IExecutionContext {
+public:
+    std::function<void()> on_cloned;
+    nav::core::CommandResult execute(const std::vector<std::string>& cmd, const std::string& wd, bool silent,
+                                     std::chrono::milliseconds timeout) override {
+        auto res = inner_.execute(cmd, wd, silent, timeout);
+        if (cmd.size() > 1 && cmd[0] == "git" && cmd[1] == "clone" && on_cloned) on_cloned();
+        return res;
+    }
+
+private:
+    nav::core::HostExecutionContext inner_;
+};
+
+}  // namespace
+
+TEST_F(CacheLock, ALeaseTakenDuringTheCloneStopsTheSwap) {
+    ShortTiming t(kStaleMs, kBeatMs);
+    CloneHookContext ctx;
+    const fs::path dir = nav::core::git_cache_dir(url_, "main");
+    ASSERT_FALSE(nav::core::ensure_git_cached(ctx, url_, "main").empty());
+    std::ofstream(dir / "sentinel") << "x";
+    fs::path lease;
+    ctx.on_cloned = [&] { lease = foreign_lease(dir); };  // appears after the wait for readers returned
+    EXPECT_TRUE(nav::core::refresh_git_cache(ctx, url_, "main").empty());
+    EXPECT_TRUE(fs::exists(dir / "sentinel"));  // entry unchanged
+    EXPECT_TRUE(nav::core::is_installed(dir));
+    EXPECT_EQ(siblings(), std::vector<std::string>{dir.filename().string()});  // no .tmp-* / .old-*
+    EXPECT_FALSE(fs::exists(nav::core::EntryLock::lock_path(dir)));            // lock released
+    EXPECT_TRUE(fs::exists(lease));
+}
+
+TEST_F(CacheLock, WithoutALateLeaseTheSwapGoesAhead) {
+    ShortTiming t(kStaleMs, kBeatMs);
+    CloneHookContext ctx;
+    const fs::path dir = nav::core::git_cache_dir(url_, "main");
+    ASSERT_FALSE(nav::core::ensure_git_cached(ctx, url_, "main").empty());
+    std::ofstream(dir / "sentinel") << "x";
+    bool cloned = false;
+    ctx.on_cloned = [&] { cloned = true; };
+    EXPECT_FALSE(nav::core::refresh_git_cache(ctx, url_, "main").empty());
+    EXPECT_TRUE(cloned);
+    EXPECT_FALSE(fs::exists(dir / "sentinel"));  // swapped
+    EXPECT_EQ(siblings(), std::vector<std::string>{dir.filename().string()});
 }

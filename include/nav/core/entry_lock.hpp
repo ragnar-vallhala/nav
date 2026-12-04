@@ -49,6 +49,9 @@ public:
     // and its `.readers` directory with ui::error) when a lease is still live
     // after `wait_limit`; the caller must then not swap the entry.
     bool wait_for_readers();
+    // One look, no waiting: is a live lease of another process there now? Own
+    // and stale leases are ignored, as in wait_for_readers().
+    bool has_live_foreign_readers() const;
 
     static std::filesystem::path lock_path(const std::filesystem::path& entry);
 

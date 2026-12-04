@@ -486,6 +486,16 @@ std::string refresh_git_cache(IExecutionContext& ctx, const std::string& url, co
     }
     std::ofstream(install_marker(tmp)) << "ok\n";
 
+    // A reader that gave up waiting for this refresh (after the wait limit) took
+    // its lease anyway; the clone may have run long enough for that. Look again
+    // just before the swap, and leave the entry alone if one is there.
+    if (lock.held() && lock.has_live_foreign_readers()) {
+        remove_tree(tmp);
+        ui::warning("Not replacing " + url + (ref.empty() ? "" : "@" + ref) +
+                    ": a running nav build started reading it during the refresh. Run the refresh again once it ends.");
+        return {};
+    }
+
     fs::path old = dir;
     old += ".old-" + unique_suffix();
     const bool had = fs::exists(dir, ec);
