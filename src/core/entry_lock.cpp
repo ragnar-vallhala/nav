@@ -250,23 +250,28 @@ EntryLock::~EntryLock() {
     if (read_first_line(path_ / "owner") == token_) remove_tree(path_);
 }
 
+bool EntryLock::has_live_foreign_readers() const {
+    bool live = false;
+    std::error_code ec;
+    std::vector<fs::path> files;
+    for (const auto& e : fs::directory_iterator(readers_path(entry_), ec)) files.push_back(e.path());
+    for (const auto& f : files) {
+        if (Leases::get().is_mine(f.filename().string())) continue;
+        if (older_than_stale(f)) {
+            fs::remove(f, ec);  // a reader that died without letting go
+            continue;
+        }
+        live = true;
+    }
+    return live;
+}
+
 bool EntryLock::wait_for_readers() {
     const fs::path dir = readers_path(entry_);
     const auto began = std::chrono::steady_clock::now();
     bool told = false;
     for (;;) {
-        bool live = false;
-        std::error_code ec;
-        std::vector<fs::path> files;
-        for (const auto& e : fs::directory_iterator(dir, ec)) files.push_back(e.path());
-        for (const auto& f : files) {
-            if (Leases::get().is_mine(f.filename().string())) continue;
-            if (older_than_stale(f)) {
-                fs::remove(f, ec);  // a reader that died without letting go
-                continue;
-            }
-            live = true;
-        }
+        const bool live = has_live_foreign_readers();
         if (!live) return true;
         if (std::chrono::steady_clock::now() - began > std::chrono::milliseconds(g_wait_ms.load())) {
             ui::error("Gave up waiting for a running nav build that is reading " + entry_.string() +
