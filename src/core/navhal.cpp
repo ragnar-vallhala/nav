@@ -13,6 +13,7 @@
 #include <sstream>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -80,6 +81,75 @@ std::string unique_suffix() {
     return std::to_string(pid) + "-" + std::to_string(ns);
 }
 
+// A per-entry lock: the directory `<entry>.lock`, taken around the first clone
+// and around a refresh of one cache entry, so two nav processes sharing a
+// NAV_HOME (several CI runners on one machine) serialize on it. create_directory
+// is atomic and exclusive on POSIX and on Windows, which a lock file opened
+// with ofstream is not. A holder killed mid-clone leaves the directory behind,
+// so a lock older than kStaleLock is broken. That is longer than a slow clone
+// of a large dependency over a poor link takes; a live holder past it loses
+// the lock and the race is back for that one entry, which is no worse than
+// having no lock. If the lock cannot be created at all (read-only cache, odd
+// filesystem) the caller goes on unlocked, as it did before locks existed.
+constexpr std::chrono::minutes kStaleLock{10};
+
+class EntryLock {
+public:
+    explicit EntryLock(const fs::path& entry) : path_(entry.string() + ".lock") {
+        std::error_code ec;
+        fs::create_directories(path_.parent_path(), ec);
+        const auto began = std::chrono::steady_clock::now();
+        bool told = false;
+        for (;;) {
+            if (fs::create_directory(path_, ec)) {
+                held_ = true;
+                return;
+            }
+            if (ec) return;  // cannot lock here: proceed unlocked
+            const auto age = fs::file_time_type::clock::now() - fs::last_write_time(path_, ec);
+            if (!ec && age > kStaleLock) {
+                // Rename first so that of several waiters only one breaks it.
+                fs::path gone = path_;
+                gone += ".stale-" + unique_suffix();
+                fs::rename(path_, gone, ec);
+                fs::remove_all(gone, ec);
+                continue;
+            }
+            if (!told && std::chrono::steady_clock::now() - began > std::chrono::seconds(3)) {
+                told = true;
+                ui::info("Waiting for another nav to finish with " + entry.string() + " (if none is running, delete " +
+                         path_.string() + ").");
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+    ~EntryLock() {
+        if (!held_) return;
+        std::error_code ec;
+        fs::remove(path_, ec);
+    }
+    EntryLock(const EntryLock&) = delete;
+    EntryLock& operator=(const EntryLock&) = delete;
+
+private:
+    fs::path path_;
+    bool held_ = false;
+};
+
+// Under the entry lock nobody else is cloning or swapping `dir`, so any
+// `<dir>.tmp-*` / `<dir>.old-*` sibling is a leftover (a killed nav, or an old
+// copy Windows could not delete while a process had files open in it).
+void sweep_leftovers(const fs::path& dir) {
+    std::error_code ec;
+    const std::string stem = dir.filename().string();
+    std::vector<fs::path> doomed;
+    for (const auto& e : fs::directory_iterator(dir.parent_path(), ec)) {
+        const std::string n = e.path().filename().string();
+        if (n.rfind(stem + ".tmp-", 0) == 0 || n.rfind(stem + ".old-", 0) == 0) doomed.push_back(e.path());
+    }
+    for (const auto& p : doomed) fs::remove_all(p, ec);
+}
+
 // Clone `url` at `ref` into the cache slot `dir`, via a temp sibling + atomic
 // rename so an interrupted clone never leaves a half-populated entry. `ref` may
 // be empty (clone the default branch). On success the completion marker is
@@ -99,6 +169,11 @@ fs::path clone_into_cache(IExecutionContext& ctx, const std::string& url,
 
     std::error_code ec;
     fs::create_directories(dir.parent_path(), ec);
+    // Absent or mid-refresh: wait for whoever is populating or swapping the
+    // entry, then use what they left rather than cloning a second copy.
+    EntryLock lock(dir);
+    if (is_installed(dir)) return dir;
+    sweep_leftovers(dir);
 
     fs::path tmp = dir;
     tmp += ".tmp-" + unique_suffix();
@@ -410,11 +485,19 @@ std::string tag_at_commit(const std::string& ls_remote_tags, const std::string& 
     return best;
 }
 
-std::string refresh_git_cache(IExecutionContext& ctx, const std::string& url, const std::string& ref) {
+std::string refresh_git_cache(IExecutionContext& ctx, const std::string& url, const std::string& ref,
+                              const std::string& want_commit) {
     if (!check_git_args(url, ref)) return {};
     const fs::path dir = git_cache_dir(url, ref);
     std::error_code ec;
     fs::create_directories(dir.parent_path(), ec);
+    EntryLock lock(dir);
+    // Another process may have refreshed the entry while this one waited.
+    if (!want_commit.empty() && is_installed(dir)) {
+        const std::string head = git_head_commit(ctx, dir);
+        if (head == want_commit) return head;
+    }
+    sweep_leftovers(dir);
     fs::path tmp = dir;
     tmp += ".tmp-" + unique_suffix();
     fs::remove_all(tmp, ec);

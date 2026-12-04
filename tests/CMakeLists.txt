@@ -39,7 +39,10 @@ add_executable(nav_tests
     test_appbuild.cpp
     test_appkconfig.cpp
     test_template_source.cpp
+    test_cache_lock.cpp
 )
+
+find_package(Threads REQUIRED)
 
 target_include_directories(nav_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -49,6 +52,7 @@ target_link_libraries(nav_tests PRIVATE
     nav_core
     GTest::gtest
     GTest::gmock
+    Threads::Threads
 )
 
 include(GoogleTest)

@@ -54,7 +54,7 @@ nav monitor --baud 115200   # open the serial monitor
 nav keeps its caches under `$NAV_HOME`, by default `~/.nav` (`%USERPROFILE%\.nav` on Windows when `HOME` is unset): NavHAL checkouts, git dependency clones at `deps/<repo>/<ref>`, and the Python venv.
 A branch ref is cloned once. `nav build` re-fetches it, once per run, when `nav.lock` pins a different commit for the same url and ref (the cache was only behind), and `nav update` always does.
 A branch that has moved past the pin still stops the build with the "nav.lock pins" mismatch until you run `nav update`.
-Refreshing replaces the cache directory, so two nav processes that share one `NAV_HOME` (for example several CI runners on one machine) can race; give each runner or job its own `NAV_HOME`.
+A first clone or a refresh of one entry takes `<entry>.lock` (a directory next to it), so several nav processes on one `NAV_HOME`, for example CI runners on one machine, queue on that entry instead of racing, and a process that finds the entry mid-refresh waits for it. A lock left by a killed nav is broken after 10 minutes (or delete the `.lock` directory). A build that is already reading an entry is not protected from a refresh of that same entry in another process (`nav update`, or a build that finds the cache behind `nav.lock`): it can see the tree change under it. Keep `nav update` away from concurrent builds on a shared `NAV_HOME`, or give each runner or job its own.
 
 ### App sources and flags (`[build]` in `nav.toml`)
 An app is `nav.toml` + `.config` + sources; nav generates the CMake. Without any of these keys the app is `src/main.c` plus `include/`.
