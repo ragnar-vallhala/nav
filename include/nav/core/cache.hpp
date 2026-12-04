@@ -59,4 +59,12 @@ std::filesystem::path install_marker(const std::filesystem::path& package_dir);
 // True when `package_dir` exists and carries the completion marker.
 bool is_installed(const std::filesystem::path& package_dir);
 
+// Delete a directory tree, best effort, never throwing. git writes pack files
+// read-only, and on Windows (MinGW) remove_all fails with "Access denied" on
+// them, which would leave an old cache entry behind for good. So when the plain
+// removal fails the read-only bits are cleared down the tree and it is retried
+// once. Symlinks are not followed. Meant for cache trees (clones, temp dirs,
+// swapped-out entries), not for a link nav made into the cache.
+void remove_tree(const std::filesystem::path& path);
+
 } // namespace nav::core

@@ -39,7 +39,7 @@ protected:
     void TearDown() override {
         unset_env("NAV_HOME");
         std::error_code ec;
-        fs::remove_all(root_, ec);
+        nav::core::remove_tree(root_);  // a git clone in it has read-only pack files
     }
 
     void git(std::vector<std::string> args) {
@@ -187,7 +187,7 @@ TEST_F(CacheLock, WaitsForALiveLockAndBreaksAStaleOne) {
     EXPECT_FALSE(fs::exists(lock));
 
     // A lock left by a killed nav is older than the stale limit and is broken.
-    fs::remove_all(dir);
+    nav::core::remove_tree(dir);
     fs::create_directories(lock);
     fs::last_write_time(lock, fs::file_time_type::clock::now() - std::chrono::minutes(11));
     EXPECT_FALSE(nav::core::ensure_git_cached(ctx, url_, "main").empty());
@@ -203,4 +203,60 @@ TEST_F(CacheLock, LeftoversOfAKilledRunAreSweptOnTheNextRefresh) {
     fs::create_directories(dir.string() + ".old-1-2");
     EXPECT_FALSE(nav::core::refresh_git_cache(ctx, url_, "main").empty());
     EXPECT_EQ(siblings(), std::vector<std::string>{dir.filename().string()});
+}
+
+// --- remove_tree ---------------------------------------------------------------
+
+namespace {
+
+// A tree like a git clone's pack directory: a read-only file in a directory
+// that is not writable. Plain remove_all cannot unlink the file there.
+void make_readonly_tree(const fs::path& root) {
+    fs::create_directories(root / "objects" / "pack");
+    std::ofstream(root / "objects" / "pack" / "x.pack") << "data";
+    std::ofstream(root / "top.txt") << "data";
+    fs::permissions(root / "objects" / "pack" / "x.pack", fs::perms::owner_read, fs::perm_options::replace);
+    fs::permissions(root / "top.txt", fs::perms::owner_read, fs::perm_options::replace);
+    fs::permissions(root / "objects" / "pack", fs::perms::owner_read | fs::perms::owner_exec,
+                    fs::perm_options::replace);
+    fs::permissions(root / "objects", fs::perms::owner_read | fs::perms::owner_exec, fs::perm_options::replace);
+}
+
+}  // namespace
+
+TEST(RemoveTree, DeletesATreeThatPlainRemoveAllCannot) {
+    if (is_root()) GTEST_SKIP() << "root ignores permission bits";
+    const fs::path base = fs::temp_directory_path() / ("nav_rmtree_" + std::to_string(::getpid()));
+    nav::core::remove_tree(base);
+    fs::create_directories(base);
+    make_readonly_tree(base / "plain");
+    make_readonly_tree(base / "helper");
+
+    std::error_code ec;
+    fs::remove_all(base / "plain", ec);
+    EXPECT_TRUE(ec) << "setup does not reproduce the failure remove_all has on read-only pack files";
+    EXPECT_TRUE(fs::exists(base / "plain"));
+
+    nav::core::remove_tree(base / "helper");
+    EXPECT_FALSE(fs::exists(base / "helper"));
+    nav::core::remove_tree(base);  // and it cleans up what plain remove_all left
+    EXPECT_FALSE(fs::exists(base));
+}
+
+TEST(RemoveTree, MissingPathIsFineAndSymlinksAreNotFollowed) {
+    const fs::path base = fs::temp_directory_path() / ("nav_rmtree2_" + std::to_string(::getpid()));
+    nav::core::remove_tree(base);
+    nav::core::remove_tree(base / "absent");  // no throw
+    fs::create_directories(base / "outside");
+    fs::create_directories(base / "tree");
+    std::ofstream(base / "outside" / "keep.txt") << "keep";
+    std::error_code ec;
+    fs::create_directory_symlink(base / "outside", base / "tree" / "link", ec);
+    if (ec) GTEST_SKIP() << "no symlinks here";
+    fs::permissions(base / "outside", fs::perms::owner_read | fs::perms::owner_exec, fs::perm_options::replace);
+    nav::core::remove_tree(base / "tree");
+    EXPECT_FALSE(fs::exists(base / "tree"));
+    EXPECT_TRUE(fs::exists(base / "outside" / "keep.txt"));  // the link's target survives
+    fs::permissions(base / "outside", fs::perms::owner_all, fs::perm_options::add);
+    nav::core::remove_tree(base);
 }

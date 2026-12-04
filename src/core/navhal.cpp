@@ -112,7 +112,7 @@ public:
                 fs::path gone = path_;
                 gone += ".stale-" + unique_suffix();
                 fs::rename(path_, gone, ec);
-                fs::remove_all(gone, ec);
+                remove_tree(gone);
                 continue;
             }
             if (!told && std::chrono::steady_clock::now() - began > std::chrono::seconds(3)) {
@@ -147,7 +147,7 @@ void sweep_leftovers(const fs::path& dir) {
         const std::string n = e.path().filename().string();
         if (n.rfind(stem + ".tmp-", 0) == 0 || n.rfind(stem + ".old-", 0) == 0) doomed.push_back(e.path());
     }
-    for (const auto& p : doomed) fs::remove_all(p, ec);
+    for (const auto& p : doomed) remove_tree(p);
 }
 
 // Clone `url` at `ref` into the cache slot `dir`, via a temp sibling + atomic
@@ -177,7 +177,7 @@ fs::path clone_into_cache(IExecutionContext& ctx, const std::string& url,
 
     fs::path tmp = dir;
     tmp += ".tmp-" + unique_suffix();
-    fs::remove_all(tmp, ec);
+    remove_tree(tmp);
 
     ui::step("Caching", "Fetching " + label + " into the shared cache (one-time)");
     std::vector<std::string> cmd = {"git", "clone", "--depth", "1"};
@@ -194,12 +194,12 @@ fs::path clone_into_cache(IExecutionContext& ctx, const std::string& url,
     if (res.exit_code != 0) {
         ui::error("Failed to clone " + label + ".");
         std::error_code rmec;
-        fs::remove_all(tmp, rmec);
+        remove_tree(tmp);
         // A concurrent run may have populated the cache in the meantime.
         return is_installed(dir) ? dir : fs::path{};
     }
 
-    if (trim_datasheets) fs::remove_all(tmp / "datasheets", ec);
+    if (trim_datasheets) remove_tree(tmp / "datasheets");
 
     // Completion marker — its presence is what is_installed() checks.
     std::ofstream(install_marker(tmp)) << "ok\n";
@@ -209,7 +209,7 @@ fs::path clone_into_cache(IExecutionContext& ctx, const std::string& url,
         // Lost a race (another run created `dir`) or cross-device move — clean up
         // and accept the cache only if it is now valid.
         std::error_code rmec;
-        fs::remove_all(tmp, rmec);
+        remove_tree(tmp);
         return is_installed(dir) ? dir : fs::path{};
     }
     return dir;
@@ -269,7 +269,7 @@ bool looks_like_commit(const std::string& r) {
 bool fetch_ref_into(IExecutionContext& ctx, const std::string& url, const std::string& ref,
                     const fs::path& tmp, const std::string& label) {
     std::error_code ec;
-    fs::remove_all(tmp, ec);
+    remove_tree(tmp);
     ui::step("Caching", "Fetching " + label + " into the shared cache");
     if (!looks_like_commit(ref)) {
         return ctx.execute({"git", "clone", "--depth", "1", "--branch", ref, "--progress", "--",
@@ -281,7 +281,7 @@ bool fetch_ref_into(IExecutionContext& ctx, const std::string& url, const std::s
         ctx.execute({"git", "-C", tmp.string(), "checkout", "-q", "--detach", "FETCH_HEAD"}, "", true)
                 .exit_code == 0)
         return true;
-    fs::remove_all(tmp, ec);
+    remove_tree(tmp);
     return ctx.execute({"git", "clone", "--progress", "--", url, tmp.string()}).exit_code == 0 &&
            ctx.execute({"git", "-C", tmp.string(), "checkout", "-q", "--detach", ref}, "", true)
                    .exit_code == 0;
@@ -296,7 +296,7 @@ std::optional<ResolvedNavhal> fetch_navhal(IExecutionContext& ctx, const NavhalS
     fs::create_directories(tmp.parent_path(), ec);
     auto fail = [&](const std::string& why) -> std::optional<ResolvedNavhal> {
         std::error_code rmec;
-        fs::remove_all(tmp, rmec);
+        remove_tree(tmp);
         ui::error(why);
         return std::nullopt;
     };
@@ -307,15 +307,15 @@ std::optional<ResolvedNavhal> fetch_navhal(IExecutionContext& ctx, const NavhalS
 
     const fs::path dir = navhal_commit_dir(spec.git, commit);
     if (is_installed(dir)) {
-        fs::remove_all(tmp, ec);
+        remove_tree(tmp);
         return ResolvedNavhal{dir, commit};
     }
-    fs::remove_all(tmp / "datasheets", ec);
+    remove_tree(tmp / "datasheets");
     std::ofstream(install_marker(tmp)) << "ok\n";
     fs::rename(tmp, dir, ec);
     if (ec) { // lost a race with another run, or a cross-device move
         std::error_code rmec;
-        fs::remove_all(tmp, rmec);
+        remove_tree(tmp);
         if (is_installed(dir)) return ResolvedNavhal{dir, commit};
         return fail("Could not place NavHAL in the cache: " + ec.message());
     }
@@ -353,7 +353,7 @@ static std::optional<ResolvedNavhal> adopt_legacy_clone(IExecutionContext& ctx, 
         if (!ec) fs::rename(tmp, dir, ec);
         if (ec) {
             std::error_code rmec;
-            fs::remove_all(tmp, rmec);
+            remove_tree(tmp);
             if (!is_installed(dir)) return std::nullopt;
         }
     }
@@ -500,14 +500,14 @@ std::string refresh_git_cache(IExecutionContext& ctx, const std::string& url, co
     sweep_leftovers(dir);
     fs::path tmp = dir;
     tmp += ".tmp-" + unique_suffix();
-    fs::remove_all(tmp, ec);
+    remove_tree(tmp);
 
     ui::step("Caching", "Refreshing " + url + (ref.empty() ? "" : "@" + ref));
     std::vector<std::string> cmd = {"git", "clone", "--depth", "1"};
     if (!ref.empty()) { cmd.push_back("--branch"); cmd.push_back(ref); }
     cmd.insert(cmd.end(), {"--recurse-submodules", "--shallow-submodules", "--progress", "--", url, tmp.string()});
     if (ctx.execute(cmd).exit_code != 0) {
-        fs::remove_all(tmp, ec);
+        remove_tree(tmp);
         ui::error("Failed to refresh " + url + (ref.empty() ? "" : "@" + ref) + ".");
         return {};
     }
@@ -520,11 +520,11 @@ std::string refresh_git_cache(IExecutionContext& ctx, const std::string& url, co
     fs::rename(tmp, dir, ec);
     if (ec) {
         if (had) fs::rename(old, dir, ec);
-        fs::remove_all(tmp, ec);
+        remove_tree(tmp);
         ui::error("Could not replace the cache entry for " + url + ".");
         return {};
     }
-    if (had) fs::remove_all(old, ec);
+    if (had) remove_tree(old);
     return git_head_commit(ctx, dir);
 }
 
