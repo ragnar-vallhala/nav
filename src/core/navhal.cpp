@@ -444,13 +444,32 @@ std::string refresh_git_cache(IExecutionContext& ctx, const std::string& url, co
     const fs::path dir = git_cache_dir(url, ref);
     std::error_code ec;
     fs::create_directories(dir.parent_path(), ec);
+    // This process may already hold a read lease on the entry (a build that
+    // resolved it, then found it behind its pin). Waiting for other processes'
+    // leases while holding our own would deadlock with a second such build, each
+    // waiting on the other, so let go first and take the lease again once the
+    // swap is done and the lock released (the caller reads the entry afterwards).
+    // Declared before the lock so it runs after the lock is released.
+    struct LeaseHandoff {
+        const fs::path& entry;
+        bool had;
+        explicit LeaseHandoff(const fs::path& e) : entry(e), had(holds_read_lease(e)) {
+            if (had) release_read_lease(e);
+        }
+        ~LeaseHandoff() {
+            if (had) acquire_read_lease(entry);
+        }
+    } handoff(dir);
     EntryLock lock(dir);
-    lock.wait_for_readers();  // builds in other processes that are reading this entry
-    // Another process may have refreshed the entry while this one waited.
+    // Another process may have refreshed the entry while this one waited for the
+    // lock; if so there is nothing to swap and nobody to wait for.
     if (!want_commit.empty() && is_installed(dir)) {
         const std::string head = git_head_commit(ctx, dir);
         if (head == want_commit) return head;
     }
+    // Builds in other processes that are reading this entry. Bounded: if they
+    // do not end, fail without touching the entry (the lock is released on return).
+    if (!lock.wait_for_readers()) return {};
     sweep_leftovers(dir);
     fs::path tmp = dir;
     tmp += ".tmp-" + unique_suffix();

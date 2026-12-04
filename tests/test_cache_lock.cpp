@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <future>
 #include <chrono>
 #include <memory>
 #include <filesystem>
@@ -254,8 +255,9 @@ namespace {
 // Short timings for the duration of a test; restored afterwards.
 struct ShortTiming {
     nav::core::LockTiming saved = nav::core::lock_timing();
-    ShortTiming(int stale_ms, int beat_ms) {
-        nav::core::set_lock_timing({std::chrono::milliseconds(stale_ms), std::chrono::milliseconds(beat_ms)});
+    ShortTiming(int stale_ms, int beat_ms, int wait_limit_ms = 300000) {
+        nav::core::set_lock_timing({std::chrono::milliseconds(stale_ms), std::chrono::milliseconds(beat_ms),
+                                    std::chrono::milliseconds(wait_limit_ms)});
     }
     ~ShortTiming() { nav::core::set_lock_timing(saved); }
 };
@@ -455,4 +457,106 @@ TEST(RemoveTree, MissingPathIsFineAndSymlinksAreNotFollowed) {
     EXPECT_TRUE(fs::exists(base / "outside" / "keep.txt"));  // the link's target survives
     fs::permissions(base / "outside", fs::perms::owner_all, fs::perm_options::add);
     nav::core::remove_tree(base);
+}
+
+// --- refreshes that wait on each other -----------------------------------------
+
+// Two nav builds on one NAV_HOME: each took a lease on the entry (ensure), then
+// each finds the entry behind the pin and refreshes it. A thread with its own
+// ScopedLeaseIdentity stands in for the second process. Both heartbeats stay
+// alive, so neither lease ever goes stale: only dropping the lease before taking
+// the lock lets them through.
+TEST_F(CacheLock, TwoBuildsThatBothHoldALeaseAndRefreshDoNotDeadlock) {
+    HostExecutionContext ctx;
+    const fs::path dir = nav::core::git_cache_dir(url_, "main");
+    ASSERT_FALSE(nav::core::ensure_git_cached(ctx, url_, "main").empty());  // A's lease
+    std::atomic<bool> b_ready{false};
+    std::promise<void> b_done;
+    std::thread b([&] {
+        nav::core::ScopedLeaseIdentity other;
+        EXPECT_FALSE(nav::core::ensure_git_cached(ctx, url_, "main").empty());  // B's lease
+        b_ready = true;
+        EXPECT_FALSE(nav::core::refresh_git_cache(ctx, url_, "main").empty());
+        EXPECT_TRUE(nav::core::holds_read_lease(dir));  // reads on afterwards
+        b_done.set_value();
+    });
+    auto b_finished = b_done.get_future();
+    while (!b_ready) sleep_ms(5);
+    auto a_finished = std::async(std::launch::async, [&] { return !nav::core::refresh_git_cache(ctx, url_, "main").empty(); });
+    if (b_finished.wait_for(std::chrono::seconds(45)) != std::future_status::ready ||
+        a_finished.wait_for(std::chrono::seconds(45)) != std::future_status::ready) {
+        ADD_FAILURE() << "deadlock: two refreshes each wait on the other's read lease";
+        std::fflush(nullptr);
+        std::_Exit(3);  // the threads are stuck for good; do not hang the run
+    }
+    b.join();
+    EXPECT_TRUE(a_finished.get());
+    EXPECT_TRUE(nav::core::holds_read_lease(dir));
+    EXPECT_FALSE(fs::exists(nav::core::EntryLock::lock_path(dir)));
+    // One lease file per holder; A's was dropped and taken again, not duplicated.
+    std::size_t n = 0;
+    for ([[maybe_unused]] const auto& e : fs::directory_iterator(nav::core::readers_path(dir))) ++n;
+    EXPECT_LE(n, 1u);  // B's identity is gone with its thread; A's is the one left
+}
+
+// A live lease that never ends (here: kept fresh by the test) must not hold a
+// refresh forever: it fails after the wait limit, leaves no lock, swaps nothing.
+TEST_F(CacheLock, ARefreshGivesUpOnALeaseThatStaysLive) {
+    ShortTiming t(60000, 50, 600);
+    HostExecutionContext ctx;
+    const fs::path dir = nav::core::git_cache_dir(url_, "main");
+    ASSERT_FALSE(nav::core::ensure_git_cached(ctx, url_, "main").empty());
+    std::ofstream(dir / "sentinel") << "x";
+    const fs::path lease = foreign_lease(dir);
+    std::atomic<bool> stop{false};
+    std::thread keeper([&] {
+        while (!stop) {
+            std::error_code ec;
+            fs::last_write_time(lease, fs::file_time_type::clock::now(), ec);
+            sleep_ms(50);
+        }
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string got = nav::core::refresh_git_cache(ctx, url_, "main");
+    const auto took = std::chrono::steady_clock::now() - t0;
+    stop = true;
+    keeper.join();
+    EXPECT_TRUE(got.empty());
+    EXPECT_GE(took, std::chrono::milliseconds(550));
+    EXPECT_LT(took, std::chrono::seconds(10));
+    EXPECT_FALSE(fs::exists(nav::core::EntryLock::lock_path(dir)));  // lock released
+    EXPECT_TRUE(fs::exists(dir / "sentinel"));                       // entry untouched
+    EXPECT_TRUE(fs::exists(lease));
+    EXPECT_TRUE(nav::core::holds_read_lease(dir));  // our own lease is back
+    EXPECT_EQ(siblings(), std::vector<std::string>{dir.filename().string()});
+}
+
+// An entry that already has the wanted commit needs no swap, so no waiting.
+TEST_F(CacheLock, AnUpToDateEntryIsNotWaitedFor) {
+    ShortTiming t(60000, 50, 300000);
+    HostExecutionContext ctx;
+    const fs::path dir = nav::core::git_cache_dir(url_, "main");
+    const std::string head = nav::core::refresh_git_cache(ctx, url_, "main");
+    ASSERT_FALSE(head.empty());
+    foreign_lease(dir);  // live for the whole test: waiting for it would hang
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_EQ(nav::core::refresh_git_cache(ctx, url_, "main", head), head);
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(5));
+}
+
+// A reader waiting on a writer that never finishes (writers of several entries
+// may be waiting on readers of one another) gives up after the limit.
+TEST_F(CacheLock, AReaderGivesUpOnAWriterThatNeverFinishes) {
+    ShortTiming t(60000, 50, 500);
+    nav::core::ScopedLeaseIdentity other;  // keep the test's lease out of the process-wide set
+    const fs::path entry = root_ / "home" / "entry";
+    fs::create_directories(entry);
+    nav::core::EntryLock writer(entry);
+    ASSERT_TRUE(writer.held());
+    const auto t0 = std::chrono::steady_clock::now();
+    nav::core::acquire_read_lease(entry);
+    const auto took = std::chrono::steady_clock::now() - t0;
+    EXPECT_GE(took, std::chrono::milliseconds(450));
+    EXPECT_LT(took, std::chrono::seconds(10));
+    EXPECT_TRUE(nav::core::holds_read_lease(entry));
 }

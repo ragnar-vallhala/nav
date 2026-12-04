@@ -27,6 +27,7 @@ namespace {
 
 std::atomic<long long> g_stale_ms{60000};
 std::atomic<long long> g_beat_ms{5000};
+std::atomic<long long> g_wait_ms{300000};
 
 // pid + a unique suffix: names a holder, and tells it apart from an earlier
 // holder in the same process.
@@ -118,12 +119,36 @@ void break_dir(const fs::path& p) {
     remove_tree(gone);
 }
 
-// Leases this process holds, kept alive together, removed at process exit.
+}  // namespace
+
+// Leases one holder (normally the whole process) holds, kept alive together and
+// removed when the set is destroyed (at process exit for the process-wide set).
 class Leases {
 public:
-    static Leases& get() {
+    static Leases& global() {
         static Leases inst;
         return inst;
+    }
+    // The set of the calling thread: the process-wide one unless a test made
+    // this thread a separate holder.
+    static Leases*& override_slot() {
+        thread_local Leases* slot = nullptr;
+        return slot;
+    }
+    static Leases& get() { return override_slot() ? *override_slot() : global(); }
+    void remove(const fs::path& entry) {
+        std::lock_guard<std::mutex> g(m_);
+        held_.erase(entry.string());
+        std::error_code ec;
+        for (auto it = files_.begin(); it != files_.end();) {
+            if (it->first == entry.string()) {
+                fs::remove(it->second, ec);
+                fs::remove(it->second.parent_path(), ec);  // only if now empty
+                it = files_.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
     bool holds(const fs::path& entry) {
         std::lock_guard<std::mutex> g(m_);
@@ -161,15 +186,21 @@ private:
     std::unique_ptr<Heartbeat> beat_;
 };
 
-}  // namespace
+ScopedLeaseIdentity::ScopedLeaseIdentity() : set_(new Leases) { Leases::override_slot() = set_.get(); }
+ScopedLeaseIdentity::~ScopedLeaseIdentity() { Leases::override_slot() = nullptr; }
+
+bool holds_read_lease(const fs::path& entry) { return Leases::get().holds(entry); }
+void release_read_lease(const fs::path& entry) { Leases::get().remove(entry); }
 
 LockTiming lock_timing() {
-    return {std::chrono::milliseconds(g_stale_ms.load()), std::chrono::milliseconds(g_beat_ms.load())};
+    return {std::chrono::milliseconds(g_stale_ms.load()), std::chrono::milliseconds(g_beat_ms.load()),
+            std::chrono::milliseconds(g_wait_ms.load())};
 }
 
 void set_lock_timing(const LockTiming& t) {
     g_stale_ms = t.stale.count();
     g_beat_ms = t.heartbeat.count();
+    g_wait_ms = t.wait_limit.count();
 }
 
 fs::path EntryLock::lock_path(const fs::path& entry) { return fs::path(entry.string() + ".lock"); }
@@ -219,7 +250,7 @@ EntryLock::~EntryLock() {
     if (read_first_line(path_ / "owner") == token_) remove_tree(path_);
 }
 
-void EntryLock::wait_for_readers() {
+bool EntryLock::wait_for_readers() {
     const fs::path dir = readers_path(entry_);
     const auto began = std::chrono::steady_clock::now();
     bool told = false;
@@ -236,7 +267,13 @@ void EntryLock::wait_for_readers() {
             }
             live = true;
         }
-        if (!live) return;
+        if (!live) return true;
+        if (std::chrono::steady_clock::now() - began > std::chrono::milliseconds(g_wait_ms.load())) {
+            ui::error("Gave up waiting for a running nav build that is reading " + entry_.string() +
+                      "; its read lease is still live in " + dir.string() +
+                      ". Another nav may be waiting on this one; stop it, or delete that directory if none is running.");
+            return false;
+        }
         if (!told && std::chrono::steady_clock::now() - began > std::chrono::seconds(3)) {
             told = true;
             ui::info("Waiting for a running nav build that is reading " + entry_.string() + " (if none is running, delete " +
@@ -265,7 +302,28 @@ void acquire_read_lease(const fs::path& entry) {
             return;
         }
         fs::remove(file, ec);
-        EntryLock wait(entry);  // returns once the writer is done (or its lock went stale)
+        // Wait for the writer to finish (or its lock to go stale). Not through
+        // an EntryLock: this reader holds leases on other entries, and a writer
+        // of one of those may be waiting on it, so the wait is bounded.
+        const auto began = std::chrono::steady_clock::now();
+        bool told = false;
+        while (fs::exists(lock, ec) && !lock_is_stale(lock)) {
+            const auto waited = std::chrono::steady_clock::now() - began;
+            if (waited > std::chrono::milliseconds(g_wait_ms.load())) {
+                ui::warning("Gave up waiting for a refresh of " + entry.string() + " (lock " + lock.string() +
+                            "); using it anyway.");
+                const fs::path late = dir / new_token();
+                { std::ofstream out(late); if (!out) return; }
+                leases.add(entry, late);
+                return;
+            }
+            if (!told && waited > std::chrono::seconds(3)) {
+                told = true;
+                ui::info("Waiting for another nav to finish with " + entry.string() + " (if none is running, delete " +
+                         lock.string() + ").");
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
     }
 }
 
