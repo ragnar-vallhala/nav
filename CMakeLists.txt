@@ -77,6 +77,7 @@ add_library(nav_core STATIC
     src/core/platform.cpp
     src/core/cache.cpp
     src/core/navhal.cpp
+    src/core/entry_lock.cpp
     src/core/kconfig_python.cpp
     src/core/board_config.cpp
     src/core/runner.cpp
