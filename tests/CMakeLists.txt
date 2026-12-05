@@ -40,6 +40,7 @@ add_executable(nav_tests
     test_appkconfig.cpp
     test_template_source.cpp
     test_cache_lock.cpp
+    test_cache_lock_xproc.cpp
 )
 
 find_package(Threads REQUIRED)
@@ -54,6 +55,13 @@ target_link_libraries(nav_tests PRIVATE
     GTest::gmock
     Threads::Threads
 )
+
+# One nav process for the cross-process cache lock tests.
+add_executable(cache_lock_helper cache_lock_helper.cpp)
+target_link_libraries(cache_lock_helper PRIVATE nav_core Threads::Threads)
+add_dependencies(nav_tests cache_lock_helper)
+target_compile_definitions(nav_tests PRIVATE
+    NAV_CACHE_LOCK_HELPER="$<TARGET_FILE:cache_lock_helper>")
 
 include(GoogleTest)
 gtest_discover_tests(nav_tests)
